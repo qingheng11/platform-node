@@ -66,14 +66,19 @@ fn diagnostics_use_a_separate_namespace_without_changing_user_state() {
         state.to_string_lossy().as_ref()
     );
     assert_eq!(result["capabilities"]["hardware_diagnostics"], true);
+    for capability in ["node_registration", "platform_tasks"] {
+        assert_eq!(result["capabilities"][capability], false);
+    }
     for capability in [
-        "node_registration",
-        "platform_tasks",
+        "scheduler_connection",
+        "scheduled_streaming",
+        "model_download",
+        "repetition_guard",
         "model_management",
         "multi_model_scheduling",
         "idle_unload",
     ] {
-        assert_eq!(result["capabilities"][capability], false);
+        assert_eq!(result["capabilities"][capability], true);
     }
     assert!(
         result["hardware"]["memory"]["total_bytes"]
@@ -86,7 +91,7 @@ fn diagnostics_use_a_separate_namespace_without_changing_user_state() {
 }
 
 #[test]
-fn unimplemented_runtime_and_login_commands_cannot_report_success() {
+fn uninitialized_service_missing_prompt_and_unsupported_login_cannot_report_success() {
     let root = TempDir::new().unwrap();
     let before = snapshot(root.path());
     for args in [vec!["serve"], vec!["login"], vec!["run", "Qwen3-0.6B"]] {

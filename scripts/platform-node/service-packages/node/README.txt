@@ -1,42 +1,83 @@
-GPU 节点安装说明
+GPU 节点安装与维护
 
-每台计算服务器安装一份。compute-node serve 负责本机加载与推理，compute-node connect 负责远程登记、上报和接单。适用环境为 Linux x86_64，glibc 要求取决于构建环境。
+适用于 Linux x86_64。glibc 要求取决于构建环境。包内 BUILD-INFO.json 记录版本
+及程序摘要。compute-node serve 管理本地推理，connect 负责远程登记、上报和接单。
 
-1. 解压与安装
+1. 安装
 
-先在下载目录用 sha256sum -c 校验对应的 .tar.gz.sha256，再解压到新目录。进入解包目录，用运行服务的普通 Linux 用户执行安装命令。
+用 sha256sum -c 校验对应的 .tar.gz.sha256，解压到新目录，以普通服务账号执行
 
     bash ./install.sh
+    export PATH="$HOME/.local/bin:$PATH"
 
-程序安装到 ~/.local/lib/compute-node/，两个 systemd 用户服务安装到 ~/.config/systemd/user/。
+安装器使用 Python 3.9 或更高版本，在 ~/.local/lib/compute-node/ 安装程序，
+在 ~/.local/bin 注册短命令，在 ~/.config/systemd/user/ 安装两个用户服务。
+新 Bash 会话自动使用更新后的 PATH。安装结束不会启动服务。
 
-安装脚本需要 Python 3，并在 ~/.local/bin 注册短命令，同时设置 Bash 的 PATH。新终端可直接使用；当前终端执行 export PATH="$HOME/.local/bin:$PATH" 后即可使用。已有配置、模型和证书可继续使用。
+首次安装时以当前用户创建私有配置。升级时请保留原有文件。
 
-2. 选择配置和数据目录
+    install -d -m 700 "$HOME/.config/compute-node-service"
+    install -m 600 node.example.json "$HOME/.config/compute-node-service/node.json"
 
-沿用现有节点身份、模型计划及制品时，继续使用原配置根和数据目录。将三项实际绝对路径写入 ~/.config/compute-node-service/service.env。
+替换节点 ID、调度地址、TLS 名称、用户目录及证书绝对路径，私钥权限为 0600。
+示例回环地址用于本机或隧道联调。跨机器部署时使用实际可达的调度器地址。
+迁移时沿用原身份和数据目录，在 ~/.config/compute-node-service/service.env
+设置 XDG_CONFIG_HOME、COMPUTE_NODE_DATA_DIR 和 COMPUTE_NODE_LINK_CONFIG
+的绝对路径。新节点先执行 compute-node init，再用 compute-node doctor --json
+核对驱动及目录。只有信任调度器提供的完整模型及运行环境清单时才启用示例中的
+prepare_sources.accept_published_models。旧配置缺少此字段时默认关闭，仍可使用本地计划。
+如需限制来源，可显式设为 false，并配置
+prepare_sources.plans、allowed_origins 和按需使用的 mtls_origins。
 
-新节点可以沿用 unit 中的默认位置。先创建 ~/.config/compute-node-service，参照 node.example.json 填写节点 ID、调度地址、TLS 名称和证书绝对路径，保存为该目录的 node.json。节点私钥由运行账号保管，权限 0600。使用以下命令初始化独立身份，再准备对应的模型计划、GGUF 文件和兼容运行环境。
+2. 启动与检查
 
-    XDG_CONFIG_HOME="$HOME/.config/compute-node-service" "$HOME/.local/lib/compute-node/compute-node" init --data-dir "$HOME/.local/state/compute-node"
+    compute-node service start --connection
+    compute-node service status
+    compute-node service status --connection
+    compute-node service logs --connection --follow
+    compute-node status
+    compute-node gpu list
+    compute-node plan list
+    compute-node model list
+    compute-node model show qwen06-auto
+    compute-node task list
+    compute-node task show <任务UUID>
 
-使用 WSL 联调时保留到管理端的 SSH 转发。正式内网联调时在 node.json 中填写节点可以直接访问的调度地址。
+启动 --connection 会同时启动本机服务。service stop --connection 停止远程连接，
+service stop 同时停止两个服务。service enable --connection 开启用户服务自启动。
+退出登录后是否继续运行由主机的 systemd 用户服务策略决定。查询脚本请加 --json。
+兼容旧命令 model-list、model-estimate、model-cancel 和 model-unload。
 
-3. 启动与查状态
+3. 准备与推理
 
-迁移正在前台运行的节点时，先确认测试任务结束，依次退出原 connect 和 serve，再用以下命令启动后台服务并查看状态。
+调度器下发受信任的准备请求后，节点按清单复用或下载 GGUF 与运行环境，校验大小
+和 SHA-256 后写入执行计划。准备完成不代表已加载，提交问题时才按需加载。
+本机也可将无取票要求的私有来源清单放到状态目录的 model-sources/<计划名>.json，
+再用 compute-node pull <计划名> 准备。使用已有计划时可直接核验和运行。
 
-    systemctl --user daemon-reload
-    systemctl --user enable --now compute-node-connect.service
-    systemctl --user status compute-node.service compute-node-connect.service
-    journalctl --user -u compute-node.service -u compute-node-connect.service -n 60 --no-pager
+    compute-node plan validate qwen06-auto
+    compute-node model estimate qwen06-auto
+    compute-node run qwen06-auto '请只回答 OK'
+    compute-node task cancel <任务UUID>
+    compute-node model unload qwen06-auto
 
-常用检查命令为 compute-node status、compute-node gpu list 和 compute-node model-list。短命令沿用节点 service.env 的配置目录和数据目录。
+网页流式结果还需配置 experience_relay_url、experience_relay_token_file，
+并接入支持同一协议的后端和网页客户端。未配置的本地问答不需要网页服务。
 
-启动 connect 会依赖本机 serve。停止接单用 systemctl --user stop compute-node-connect.service。要一起停止，用 systemctl --user stop compute-node.service。退出登录仍需运行时，由管理员安排该账号的 lingering 或系统服务。
+4. 输出策略
 
-4. 升级与验收
+    compute-node generation show
+    compute-node generation unlimited
+    compute-node generation plan
 
-节点停止接单并结束在跑任务后，停止节点服务。校验新包后备份原二进制和 unit，替换对应安装文件，保留节点配置、证书和数据目录，重新 daemon-reload 并启动。安装脚本可重复安装同一版本，发现不同文件会提示人工检查。
+默认按计划执行。unlimited 对后续任务取消固定输出 Token 限额，仍受上下文容量、
+运行时间和协议大小限制。plan 恢复按原计划执行。两种策略都分别检测思考和正文
+中的重复循环。因检测而停止且缺失最终用量时，Token 保持未知。第三方 DSH 算法
+的授权及适配说明见 licenses/dsh-loop-detector-LICENSE.txt。
 
-在管理机上用 compute-scheduler status 确认节点库存，再提交一条受支持的模型问答并核对回执。
+5. 升级
+
+管理机先执行 compute-scheduler node drain gpu-1，确认任务已结束后，在节点上执行
+compute-node service stop。校验新包，解压后执行 bash ./install.sh --upgrade。
+安装器备份被替换的二进制，保留原配置和服务单元。重新启动连接后，核对节点库存，
+再由管理机执行 compute-scheduler node resume gpu-1。请将示例节点 ID 换成实际值。

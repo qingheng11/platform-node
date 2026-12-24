@@ -37,6 +37,7 @@ pub struct RemoteConfig {
 struct AllowedNode {
     id: String,
     certificate: PathBuf,
+    #[serde(default)]
     plans: Vec<String>,
     installation_id: Option<Uuid>,
 }
@@ -91,13 +92,12 @@ impl RemoteConfig {
         for node in self.nodes {
             if !valid_name(&node.id)
                 || !ids.insert(node.id.clone())
-                || node.plans.is_empty()
                 || node.plans.iter().any(|plan| !valid_name(plan))
                 || node
                     .installation_id
                     .is_some_and(|id| id.is_nil() || !installations.insert(id))
             {
-                return Err("远程节点 ID 重复、无效或缺少有效模型计划。".into());
+                return Err("远程节点 ID、模型计划或安装身份无效或重复。".into());
             }
             let chain = tls::certificates(&node.certificate)?;
             if peers
@@ -223,6 +223,8 @@ impl Hub {
                 plan: job.plan,
                 prompt: job.prompt,
                 web: job.web,
+                streaming: job.streaming,
+                mode: job.mode,
             });
         } else {
             scheduler.complete(
@@ -252,7 +254,10 @@ impl Hub {
         heartbeat: Heartbeat,
         now: Instant,
     ) -> Result<Reply, String> {
-        if heartbeat.version != VERSION || heartbeat.available_slots > MAX_IN_FLIGHT {
+        if heartbeat.version != VERSION
+            || heartbeat.available_slots > MAX_IN_FLIGHT
+            || heartbeat.streaming_attempts.len() > MAX_IN_FLIGHT
+        {
             return Err("远程联调协议版本或可用任务数无效。".into());
         }
         let session = self
@@ -292,13 +297,28 @@ impl Hub {
                     .any(|assignment| assignment.attempt == report.attempt)
                     || report.result.as_ref().is_ok_and(|output| {
                         output.task_id != active.task
-                            || (active.web && !output.answer.text.is_empty())
+                            || (active.web
+                                && (!output.answer.text.is_empty()
+                                    || output.answer.reasoning_text.is_some()))
                     })
                 {
                     return Err("远程任务回执与派发记录不匹配。".into());
                 }
                 scheduler.complete(active.task, report.result, now);
                 session.active.remove(&report.attempt);
+            }
+        }
+        if endpoint.is_some() {
+            if let Some(inventory) = &heartbeat.inventory {
+                for attempt in heartbeat.streaming_attempts {
+                    if let Some(active) = session
+                        .active
+                        .get(&attempt)
+                        .filter(|active| active.web && active.run == inventory.run)
+                    {
+                        scheduler.stream_started(active.task, attempt);
+                    }
+                }
             }
         }
         session.pending.retain(|assignment| {
@@ -330,7 +350,19 @@ impl Hub {
                     false
                 });
             }
+            let web_ready = endpoint.is_some();
             scheduler.update_remote(peer.index, inventory, endpoint, now);
+            if web_ready {
+                scheduler
+                    .update_published_acceptance(peer.index, heartbeat.accept_published_models);
+                scheduler.update_prepare_report(
+                    peer.index,
+                    heartbeat.prepare_plans,
+                    heartbeat.prepare_source_plans,
+                    heartbeat.prepare_status,
+                    heartbeat.runtime_ticket_supported,
+                );
+            }
             let count = heartbeat.available_slots.min(session.pending.len());
             session.pending.drain(..count).collect()
         } else {
@@ -341,7 +373,21 @@ impl Hub {
             );
             Vec::new()
         };
+        if let Some(plan) = heartbeat.prewarm_failed {
+            scheduler.prewarm_failed(peer.index, &plan, now);
+        }
+        let prewarm = scheduler
+            .run(peer.index, now)
+            .and_then(|_| scheduler.prewarm_for(peer.index))
+            .map(str::to_owned);
+        let prepare = scheduler.prepare_for(peer.index, now);
+        let prepare_source = prepare.as_deref().and_then(|plan| {
+            scheduler.prepare_reply_source(peer.index, plan, heartbeat.prepare_ticket.as_ref(), now)
+        });
         Ok(Reply {
+            prepare,
+            prepare_source,
+            prewarm,
             version: VERSION,
             node_id: scheduler.node_id(peer.index).into(),
             assignments,

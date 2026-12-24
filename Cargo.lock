@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "compute-node"
-version = "0.1.0"
+version = "0.2.13"
 dependencies = [
  "dirs",
  "hardware-probe",
@@ -288,13 +288,16 @@ dependencies = [
 
 [[package]]
 name = "compute-scheduler"
-version = "0.1.0"
+version = "0.2.15"
 dependencies = [
+ "chrono",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
  "platform-node-link",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

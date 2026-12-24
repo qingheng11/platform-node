@@ -1,7 +1,7 @@
 [package]
 name = "hardware-probe"
 version = "0.1.0"
-description = "Reusable local hardware discovery for Platform Node clients"
+description = "Local hardware discovery for Platform Node"
 edition = "2021"
 license = "MIT"
 publish = false

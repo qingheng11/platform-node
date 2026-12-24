@@ -1,5 +1,6 @@
 {
   "node_id": "gpu-1",
+  "prepare_sources": {"accept_published_models": true},
   "scheduler": "127.0.0.1:8743",
   "server_name": "compute-scheduler.test",
   "ca_certificate": "/home/compute/.config/compute-node-service/pki/ca.pem",

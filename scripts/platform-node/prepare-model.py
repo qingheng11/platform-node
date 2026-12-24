@@ -84,7 +84,7 @@ def prepare(args):
     with model_source.open("rb") as stream:
         if stream.read(4) != b"GGUF":
             raise ValueError("文件头不是 GGUF")
-    state = json.loads(subprocess.check_output([str(ROOT / "node.sh"), "init", "--json"]))["paths"]
+    state = json.loads(subprocess.check_output(["bash", str(ROOT / "node.sh"), "init", "--json"]))["paths"]
     plan_dir = Path(state["state"]) / "model-plans"
     models = Path(state["models"])
     runtimes = Path(state["environments"])
@@ -136,7 +136,7 @@ def reuse(args):
         raise ValueError("--reuse-plan 不与新制品或手动预算混用")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}",args.reuse_plan):
         raise ValueError("原计划名无效")
-    state=json.loads(subprocess.check_output([str(ROOT/"node.sh"),"init","--json"]))["paths"]
+    state=json.loads(subprocess.check_output(["bash",str(ROOT/"node.sh"),"init","--json"]))["paths"]
     plans=Path(state["state"])/"model-plans"
     with (ROOT/".prepare.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)

@@ -52,11 +52,11 @@ fn default_output_tokens() -> u32 {
 #[serde(deny_unknown_fields)]
 pub(super) struct ModelSpec {
     schema_version: u32,
-    model_id: String,
-    variant_id: String,
-    runtime_id: String,
-    model_file: String,
-    model_sha256: String,
+    pub model_id: String,
+    pub variant_id: String,
+    pub runtime_id: String,
+    pub model_file: String,
+    pub model_sha256: String,
     pub runtime_files: BTreeMap<String, String>,
     context_tokens: u32,
     #[serde(default = "one_slot")]
@@ -77,7 +77,11 @@ pub(super) struct ModelSpec {
     pub max_gpus: u8,
     #[serde(default)]
     pub gpu_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    online_experience: Option<OnlineExperience>,
 }
+
+use platform_node_link::web::OnlineExperience;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,8 +120,17 @@ pub(super) struct Assets {
 #[derive(Serialize)]
 pub(super) struct Answer {
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_text: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<String>,
+    usage_status: String,
 }
 
 pub(super) enum TaskResult {
@@ -149,6 +162,22 @@ pub(super) fn valid_component(value: &str) -> bool {
 }
 
 impl ModelSpec {
+    pub fn capabilities(&self) -> platform_node_link::web::ModelCapabilities {
+        self.online_experience
+            .as_ref()
+            .map_or_else(Default::default, OnlineExperience::capabilities)
+    }
+
+    pub fn supports_web_streaming(&self) -> bool {
+        self.capabilities().streaming
+    }
+
+    pub fn supports_web_mode(&self, mode: platform_node_link::web::Mode) -> bool {
+        self.online_experience
+            .as_ref()
+            .is_some_and(|profile| profile.capabilities().supports(mode))
+    }
+
     pub(super) fn memory_arguments_without_common(&self) -> Vec<String> {
         // One policy for estimator and server: fixed batch, KV dtype and FA.
         [
@@ -184,6 +213,10 @@ impl ModelSpec {
     }
 
     pub(super) fn verify(&self, paths: &Paths) -> Result<Assets, String> {
+        self.check_assets(paths, true)
+    }
+
+    pub(super) fn validate_template(&self) -> Result<(), String> {
         if self.schema_version != 1
             || ![
                 &self.model_id,
@@ -209,6 +242,14 @@ impl ModelSpec {
         {
             return Err("本机模型计划的版本、路径、文件清单或资源参数无效。".into());
         }
+        if let Some(profile) = &self.online_experience {
+            profile.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_assets(&self, paths: &Paths, hash: bool) -> Result<Assets, String> {
+        self.validate_template()?;
         let model = paths.models.join(&self.model_file);
         let runtime = paths.environments.join(&self.runtime_id);
         if runtime.as_os_str().as_encoded_bytes().contains(&b':') {
@@ -230,7 +271,7 @@ impl ModelSpec {
                 .ok_or("环境目录含计划以外的文件。")?;
             let magic =
                 (name == RUNNER_NAME || name == "llama-fit-params").then_some(&b"\x7fELF"[..]);
-            verify_file(&entry.path(), digest, magic)?;
+            verify_file(&entry.path(), digest, magic, hash)?;
             count += 1;
         }
         if count != self.runtime_files.len() {
@@ -241,12 +282,17 @@ impl ModelSpec {
         if executable.permissions().mode() & 0o100 == 0 {
             return Err("llama-server 未设置当前用户执行权限。".into());
         }
-        verify_file(&model, &self.model_sha256, Some(b"GGUF"))?;
+        verify_file(&model, &self.model_sha256, Some(b"GGUF"), hash)?;
         Ok(Assets { model, runtime })
     }
 }
 
-fn verify_file(path: &Path, expected: &str, magic: Option<&[u8]>) -> Result<(), String> {
+pub(super) fn verify_file(
+    path: &Path,
+    expected: &str,
+    magic: Option<&[u8]>,
+    hash: bool,
+) -> Result<(), String> {
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("模型计划中的 SHA256 无效。".into());
     }
@@ -275,6 +321,9 @@ fn verify_file(path: &Path, expected: &str, magic: Option<&[u8]>) -> Result<(), 
         }
         digest.update(header);
     }
+    if !hash {
+        return Ok(());
+    }
     let mut bytes = vec![0; 256 * 1024];
     loop {
         let count = file.read(&mut bytes).map_err(|e| e.to_string())?;
@@ -287,6 +336,57 @@ fn verify_file(path: &Path, expected: &str, magic: Option<&[u8]>) -> Result<(), 
         return Err(format!("制品 SHA256 校验失败：{}", path.display()));
     }
     Ok(())
+}
+
+pub(super) fn plan_assets(paths: &Paths) -> Result<BTreeMap<String, bool>, String> {
+    let dir = paths.state.join("model-plans");
+    if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(BTreeMap::new());
+    }
+    private_fs::check_directory(&dir)?;
+    let mut plans = BTreeMap::new();
+    for entry in fs::read_dir(&dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(plan) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|plan| valid_component(plan))
+        else {
+            continue;
+        };
+        let present = local_plan(paths, plan)
+            .and_then(|spec| spec.check_assets(paths, false))
+            .is_ok();
+        plans.insert(plan.to_owned(), present);
+        if plans.len() > 256 {
+            return Err("模型计划数量超过 256。".into());
+        }
+    }
+    Ok(plans)
+}
+
+/// Resolve an old caller on a migrated node while keeping an explicitly
+/// installed legacy plan usable on installations that have not migrated.
+pub(super) fn resolve_legacy_alias<'a>(directory: &Path, requested: &'a str) -> &'a str {
+    let canonical = platform_node_link::canonical_plan_name(requested);
+    if canonical != requested
+        && fs::symlink_metadata(directory.join(format!("{requested}.json")))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && directory.join(format!("{canonical}.json")).is_file()
+    {
+        canonical
+    } else {
+        requested
+    }
+}
+
+pub(super) fn local_plan(paths: &Paths, plan: &str) -> Result<ModelSpec, String> {
+    if !valid_component(plan) {
+        return Err("模型计划名无效。".into());
+    }
+    let path = paths.state.join("model-plans").join(format!("{plan}.json"));
+    private_fs::read_json(&path)?.ok_or_else(|| "节点未配置该本机模型计划。".into())
 }
 
 pub(super) fn check(paths: Paths, spec_path: &Path, output_json: bool) -> Result<(), String> {
@@ -386,6 +486,7 @@ pub(super) struct Runner {
     _key_file: KeyFile,
     _slot_directory: Option<SlotDirectory>,
     client: Client,
+    online_experience: Option<OnlineExperience>,
 }
 
 #[derive(Clone)]
@@ -393,6 +494,7 @@ pub(super) struct RunnerConnection {
     client: Client,
     url: String,
     key: String,
+    online_experience: Option<OnlineExperience>,
 }
 
 impl Runner {
@@ -476,6 +578,8 @@ impl Runner {
                 "--parallel",
                 &spec.parallel_slots.to_string(),
                 "--no-webui",
+                "--n-predict",
+                "-1",
                 "--ctx-size",
                 &(spec.context_tokens * u32::from(spec.parallel_slots)).to_string(),
                 "--n-gpu-layers",
@@ -494,7 +598,7 @@ impl Runner {
             command.args(placement.arguments());
         }
         command.args(spec.memory_arguments_without_common());
-        let slot_directory = if spec.parallel_slots > 1 {
+        let slot_directory = {
             let path = paths
                 .runtime
                 .join(format!("model-slots-{}", instance.instance_id));
@@ -506,8 +610,6 @@ impl Runner {
                 .map_err(|e| e.to_string())?;
             command.arg("--slot-save-path").arg(&path);
             Some(SlotDirectory(path))
-        } else {
-            None
         };
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: the child hook uses only async-signal-safe system calls. The
@@ -550,6 +652,7 @@ impl Runner {
             _key_file: key_path,
             _slot_directory: slot_directory,
             client,
+            online_experience: spec.online_experience.clone(),
         })
     }
 
@@ -587,6 +690,7 @@ impl Runner {
             client: self.client.clone(),
             url: self.url(),
             key: self.key.clone(),
+            online_experience: self.online_experience.clone(),
         }
     }
 
@@ -654,18 +758,23 @@ impl RunnerConnection {
         slot_id: u8,
         prompt: &str,
         cancel: &mut watch::Receiver<bool>,
+        streaming: Option<(&crate::model_stream::Stream, platform_node_link::web::Mode)>,
+        policy: &crate::generation_policy::Policy,
     ) -> Result<TaskResult, String> {
         if *cancel.borrow() {
             return Ok(TaskResult::Cancelled {
                 execution_started: false,
             });
         }
-        if spec.parallel_slots == 1 {
-            let response = self.submit(prompt, None, spec.output_tokens).await?;
-            return Ok(TaskResult::Finished(Ok(parse_answer(response).await?)));
-        }
         let reply = {
-            let response = self.submit(prompt, Some(slot_id), spec.output_tokens);
+            let response = self.submit_mode(
+                prompt,
+                Some(slot_id),
+                policy.request_limit(spec.output_tokens),
+                GENERATION_TIMEOUT,
+                streaming.map(|(_, mode)| mode),
+                true,
+            );
             tokio::pin!(response);
             tokio::select! {
                 biased;
@@ -685,7 +794,13 @@ impl RunnerConnection {
             }
         };
         let answer = match reply {
-            Some(response) => TaskResult::Finished(parse_answer(response).await),
+            Some(response) => {
+                tokio::select! {
+                    biased;
+                    result = parse_stream(response, streaming.map(|(stream, _)| stream)) => TaskResult::Finished(result),
+                    _ = cancel.wait_for(|requested| *requested) => TaskResult::Cancelled { execution_started: true },
+                }
+            }
             None => TaskResult::Cancelled {
                 execution_started: true,
             },
@@ -727,7 +842,7 @@ impl RunnerConnection {
         &self,
         prompt: &str,
         slot_id: Option<u8>,
-        max_tokens: u32,
+        max_tokens: i32,
     ) -> Result<reqwest::Response, String> {
         self.submit_with_timeout(prompt, slot_id, max_tokens, GENERATION_TIMEOUT)
             .await
@@ -737,15 +852,70 @@ impl RunnerConnection {
         &self,
         prompt: &str,
         slot_id: Option<u8>,
-        max_tokens: u32,
+        max_tokens: i32,
         budget: Duration,
+    ) -> Result<reqwest::Response, String> {
+        self.submit_mode(prompt, slot_id, max_tokens, budget, None, false)
+            .await
+    }
+
+    async fn submit_mode(
+        &self,
+        prompt: &str,
+        slot_id: Option<u8>,
+        max_tokens: i32,
+        budget: Duration,
+        mode: Option<platform_node_link::web::Mode>,
+        stream_response: bool,
     ) -> Result<reqwest::Response, String> {
         let mut body = json!({
             "model": ALIAS,
             "messages": [{"role":"user","content":prompt}],
-            "max_tokens": max_tokens, "temperature": 0, "stream": false, "cache_prompt": false,
+            "max_tokens": max_tokens, "temperature": 0, "stream": stream_response, "cache_prompt": false,
             "chat_template_kwargs": {"enable_thinking": false}
         });
+        if stream_response {
+            body["stream_options"] = json!({"include_usage":true});
+            body["reasoning_format"] = json!("deepseek");
+        }
+        if let Some(mode) = mode {
+            body.as_object_mut()
+                .expect("request object")
+                .remove("temperature");
+            body["chat_template_kwargs"]["enable_thinking"] =
+                json!(mode == platform_node_link::web::Mode::Thinking);
+            let sampling = self
+                .online_experience
+                .as_ref()
+                .and_then(|p| p.sampling(mode))
+                .ok_or("执行计划未配置所请求的模式。")?;
+            if let Some(fields) = serde_json::to_value(sampling)
+                .map_err(|e| e.to_string())?
+                .as_object()
+            {
+                body.as_object_mut()
+                    .expect("request object")
+                    .extend(fields.clone());
+            }
+        }
+        if mode.is_none() {
+            if let Some(profile) = &self.online_experience {
+                let sampling = profile
+                    .sampling(platform_node_link::web::Mode::Normal)
+                    .ok_or("执行计划未配置普通模式。")?;
+                body.as_object_mut()
+                    .expect("request object")
+                    .remove("temperature");
+                if let Some(fields) = serde_json::to_value(sampling)
+                    .map_err(|e| e.to_string())?
+                    .as_object()
+                {
+                    body.as_object_mut()
+                        .expect("request object")
+                        .extend(fields.clone());
+                }
+            }
+        }
         if let Some(id) = slot_id {
             body["id_slot"] = json!(id);
         }
@@ -790,11 +960,227 @@ async fn parse_answer(response: reqwest::Response) -> Result<Answer, String> {
         .as_str()
         .filter(|text| !text.trim().is_empty())
         .ok_or("模型未返回可用文本。")?;
-    Ok(Answer {
-        text: text.to_owned(),
-        input_tokens: response["usage"]["prompt_tokens"].as_u64(),
-        output_tokens: response["usage"]["completion_tokens"].as_u64(),
-    })
+    let mut answer = answer_with_usage(
+        text.to_owned(),
+        None,
+        &response["usage"],
+        &response["timings"],
+    );
+    answer.stop_reason = response["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::to_owned);
+    Ok(answer)
+}
+
+#[derive(Default)]
+struct StreamAnswer {
+    text: String,
+    reasoning: String,
+    text_chars: u64,
+    reasoning_chars: u64,
+    encoded_bytes: usize,
+    usage: Value,
+    timings: Value,
+    finish_reason: Option<String>,
+    guard: crate::repetition_guard::Guard,
+}
+
+impl StreamAnswer {
+    fn delta(
+        &mut self,
+        kind: platform_node_link::web::EventKind,
+        content: &str,
+        stream: Option<&crate::model_stream::Stream>,
+    ) -> Result<Option<&'static str>, String> {
+        use crate::repetition_guard::Channel;
+        use platform_node_link::web::EventKind;
+        let channel = match kind {
+            EventKind::TextDelta => Channel::Text,
+            EventKind::ReasoningDelta => Channel::Reasoning,
+        };
+        let previous_chars = match channel {
+            Channel::Text => self.text_chars,
+            Channel::Reasoning => self.reasoning_chars,
+        };
+        let hit = self.guard.feed(channel, content);
+        let accepted = match &hit {
+            Some(hit) => {
+                let count = usize::try_from(hit.observed_chars.saturating_sub(previous_chars))
+                    .unwrap_or(usize::MAX);
+                let end = content
+                    .char_indices()
+                    .nth(count)
+                    .map_or(content.len(), |(index, _)| index);
+                &content[..end]
+            }
+            None => content,
+        };
+        // The bounded result/iroh protocol remains a byte resource boundary,
+        // independent of the configurable token generation budget.
+        let encoded = serde_json::to_string(accepted)
+            .map_err(|error| error.to_string())?
+            .len()
+            .saturating_sub(2);
+        if self
+            .text
+            .len()
+            .saturating_add(self.reasoning.len())
+            .saturating_add(accepted.len())
+            > 40 * 1024
+            || self.encoded_bytes.saturating_add(encoded) > 48 * 1024
+        {
+            return Ok(Some("output_size"));
+        }
+        if let Some(stream) = stream {
+            stream.push(kind, accepted)?;
+        }
+        self.encoded_bytes += encoded;
+        let accepted_chars = accepted.chars().count() as u64;
+        match channel {
+            Channel::Text => {
+                self.text.push_str(accepted);
+                self.text_chars += accepted_chars;
+            }
+            Channel::Reasoning => {
+                self.reasoning.push_str(accepted);
+                self.reasoning_chars += accepted_chars;
+            }
+        }
+        if let Some(hit) = hit {
+            // Detection metadata never includes a user's generated text.
+            eprintln!(
+                "model_generation_guard {}",
+                serde_json::to_string(&hit).map_err(|error| error.to_string())?
+            );
+            Ok(Some("repetition"))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn finish(mut self) -> Result<Answer, String> {
+        if self.text.is_empty() && self.reasoning.is_empty() {
+            return Err("模型未返回可用增量。".into());
+        }
+        if self.guard.finish().is_some() || self.guard.hit().is_some() {
+            self.finish_reason = Some("repetition".into());
+        }
+        let mut answer = answer_with_usage(
+            self.text,
+            (!self.reasoning.is_empty()).then_some(self.reasoning),
+            &self.usage,
+            &self.timings,
+        );
+        answer.stop_reason = self.finish_reason;
+        Ok(answer)
+    }
+
+    fn interrupted(self, reason: &'static str) -> Answer {
+        // A disconnect does not deliver llama-server's final usage. Do not
+        // promote a partial usage frame or count characters as final tokens.
+        let mut answer = answer_with_usage(
+            self.text,
+            (!self.reasoning.is_empty()).then_some(self.reasoning),
+            &Value::Null,
+            &Value::Null,
+        );
+        answer.stop_reason = Some(reason.into());
+        answer
+    }
+}
+
+async fn parse_stream(
+    mut response: reqwest::Response,
+    stream: Option<&crate::model_stream::Stream>,
+) -> Result<Answer, String> {
+    use platform_node_link::web::EventKind;
+    if !response.status().is_success() {
+        return Err(format!("模型流式 HTTP 请求失败（{}）。", response.status()));
+    }
+    let mut buffered = Vec::new();
+    let mut answer = StreamAnswer::default();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| error.without_url().to_string())?
+    {
+        buffered.extend_from_slice(&chunk);
+        let mut offset = 0;
+        while let Some(length) = buffered[offset..].iter().position(|byte| *byte == b'\n') {
+            if length > MAX_RESPONSE {
+                return Err("模型流式帧超限。".into());
+            }
+            let row = &buffered[offset..offset + length];
+            offset += length + 1;
+            let Some(data) = row.strip_prefix(b"data:") else {
+                continue;
+            };
+            let data = data.trim_ascii();
+            if data == b"[DONE]" {
+                return answer.finish();
+            }
+            let value: Value = serde_json::from_slice(data).map_err(|_| "模型流式帧无效。")?;
+            if !value["error"].is_null() {
+                return Err("模型运行器返回流式生成错误。".into());
+            }
+            if !value["usage"].is_null() {
+                answer.usage = value["usage"].clone();
+            }
+            if !value["timings"].is_null() {
+                answer.timings = value["timings"].clone();
+            }
+            if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                answer.finish_reason = Some(reason.to_owned());
+            }
+            let delta = &value["choices"][0]["delta"];
+            if let Some(content) = delta["reasoning_content"].as_str() {
+                if let Some(reason) = answer.delta(EventKind::ReasoningDelta, content, stream)? {
+                    return Ok(answer.interrupted(reason));
+                }
+            }
+            if let Some(content) = delta["content"].as_str() {
+                if let Some(reason) = answer.delta(EventKind::TextDelta, content, stream)? {
+                    return Ok(answer.interrupted(reason));
+                }
+            }
+        }
+        buffered.drain(..offset);
+        if buffered.len() > MAX_RESPONSE {
+            return Err("模型流式帧超限。".into());
+        }
+    }
+    Err("模型在流式终态前中断。".into())
+}
+
+fn answer_with_usage(
+    text: String,
+    reasoning_text: Option<String>,
+    usage: &Value,
+    timings: &Value,
+) -> Answer {
+    let generation_duration_ms = timings["predicted_ms"]
+        .as_f64()
+        .filter(|ms| ms.is_finite() && *ms > 0.0 && *ms < u64::MAX as f64)
+        .map(|ms| (ms.round() as u64).max(1));
+    let tokens_per_second = timings["predicted_per_second"]
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate > 0.0);
+    Answer {
+        text,
+        reasoning_text,
+        input_tokens: usage["prompt_tokens"].as_u64(),
+        output_tokens: usage["completion_tokens"].as_u64(),
+        generation_duration_ms,
+        tokens_per_second,
+        stop_reason: None,
+        usage_status: if usage["prompt_tokens"].as_u64().is_some()
+            && usage["completion_tokens"].as_u64().is_some()
+        {
+            "known".into()
+        } else {
+            "unknown".into()
+        },
+    }
 }
 
 fn owns_listener(pid: u32, port: u16) -> bool {
@@ -974,7 +1360,7 @@ mod generation_timeout_tests {
             let mut request = [0; 8192];
             let _ = stream.read(&mut request).await.unwrap();
             sleep(delay).await;
-            let body = r#"{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}"#;
+            let body = r#"{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":2,"completion_tokens":1},"timings":{"predicted_ms":125.24,"predicted_per_second":8.0}}"#;
             let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
             let _ = stream.write_all(response.as_bytes()).await;
         });
@@ -983,6 +1369,7 @@ mod generation_timeout_tests {
 
     fn connection(url: String) -> RunnerConnection {
         RunnerConnection {
+            online_experience: None,
             url,
             key: "private-test-key".into(),
             client: runner_client_builder()
@@ -1004,7 +1391,10 @@ mod generation_timeout_tests {
                 .unwrap();
             let answer = parse_answer(response).await.unwrap();
             assert_eq!(answer.text, "OK");
+            assert_eq!(answer.input_tokens, Some(2));
             assert_eq!(answer.output_tokens, Some(1));
+            assert_eq!(answer.generation_duration_ms, Some(125));
+            assert_eq!(answer.tokens_per_second, Some(8.0));
             job.await.unwrap();
         });
     }
@@ -1023,3 +1413,30 @@ mod generation_timeout_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod migrated_plan_names {
+    use super::*;
+
+    #[test]
+    fn old_callers_follow_migrated_plans_only() {
+        let dir = tempfile::tempdir().unwrap();
+        for (old, new) in [
+            ("qwen06-auto", "Qwen3-0.6B-auto"),
+            ("qwen17-auto", "Qwen3-1.7B-auto"),
+        ] {
+            assert_eq!(resolve_legacy_alias(dir.path(), old), old);
+            assert!(valid_component(new));
+            fs::write(dir.path().join(format!("{new}.json")), b"{}").unwrap();
+            assert_eq!(resolve_legacy_alias(dir.path(), old), new);
+            assert_eq!(resolve_legacy_alias(dir.path(), new), new);
+            fs::write(dir.path().join(format!("{old}.json")), b"{}").unwrap();
+            assert_eq!(resolve_legacy_alias(dir.path(), old), old);
+        }
+        assert_eq!(resolve_legacy_alias(dir.path(), "qwen06-q8"), "qwen06-q8");
+    }
+}
+
+#[cfg(test)]
+#[path = "local_model_guard_tests.rs"]
+mod guard_tests;

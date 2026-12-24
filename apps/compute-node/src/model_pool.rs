@@ -19,10 +19,17 @@ use tokio::{
 
 use crate::{
     local_model::{self, Assets, Instance, ModelSpec, Phase, Runner, RunnerConnection},
+    model_stream::{Stream, Streams},
     private_fs,
     resource_plan::{self, Placement, Sample},
     state::Paths,
 };
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Streaming {
+    pub attempt: uuid::Uuid,
+    pub mode: platform_node_link::web::Mode,
+}
 
 const MAX_INSTANCES: usize = 8;
 const MAX_TASK_IDS: usize = 4096;
@@ -32,6 +39,9 @@ const MAX_TASK_IDS: usize = 4096;
 pub(super) enum ModelRequest {
     List,
     GpuList,
+    Prewarm {
+        plan: String,
+    },
     Estimate {
         plan: String,
     },
@@ -39,6 +49,12 @@ pub(super) enum ModelRequest {
         plan: String,
         task_id: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streaming: Option<Streaming>,
+    },
+    StreamEvents {
+        attempt: uuid::Uuid,
+        after: u64,
     },
     Cancel {
         task_id: String,
@@ -54,6 +70,7 @@ pub(super) struct ModelPool {
     registry: Mutex<Registry>,
     admission: AsyncMutex<()>,
     shutdown: watch::Sender<bool>,
+    streams: Streams,
 }
 
 #[derive(Default)]
@@ -69,6 +86,9 @@ struct Entry {
     idle_since: Option<Instant>,
     unloading: bool,
     calibration_error: Option<String>,
+    keep_warm_until: Option<Instant>,
+    load_duration_ms: Option<u64>,
+    reserved_at: Instant,
 }
 
 struct ActiveTask {
@@ -132,6 +152,7 @@ impl ModelPool {
             registry: Mutex::new(Registry::default()),
             admission: AsyncMutex::new(()),
             shutdown: watch::channel(false).0,
+            streams: Streams::default(),
         })
     }
 
@@ -139,7 +160,18 @@ impl ModelPool {
         self.registry.lock().expect("model registry poisoned")
     }
 
-    pub async fn execute(&self, request: ModelRequest) -> Result<Value, String> {
+    pub async fn execute(&self, mut request: ModelRequest) -> Result<Value, String> {
+        if let ModelRequest::Prewarm { plan }
+        | ModelRequest::Estimate { plan }
+        | ModelRequest::Infer { plan, .. }
+        | ModelRequest::Unload { plan } = &mut request
+        {
+            let actual =
+                local_model::resolve_legacy_alias(&self.paths.state.join("model-plans"), plan);
+            if actual != plan.as_str() {
+                *plan = actual.to_owned();
+            }
+        }
         match request {
             ModelRequest::List => {
                 self.reap_idle().await;
@@ -158,12 +190,42 @@ impl ModelPool {
                             "slots_total": entry.slot.spec.parallel_slots,
                             "unloading": entry.unloading,
                             "calibration_error":entry.calibration_error,
+                            "load_duration_ms":entry.load_duration_ms,
+                            "gpu_count": entry.view.placement.as_ref().map(|placement| placement.gpus.len()),
                         })
                     })
                     .collect();
-                Ok(json!({"instances": entries}))
+                let paths = self.paths.clone();
+                let (assets, streaming, capabilities) = tokio::task::spawn_blocking(move || {
+                    let assets = local_model::plan_assets(&paths).ok();
+                    let capabilities: BTreeMap<_, _> = assets
+                        .iter()
+                        .flatten()
+                        .filter_map(|(plan, _)| {
+                            local_model::local_plan(&paths, plan)
+                                .ok()
+                                .map(|spec| (plan.clone(), spec.capabilities()))
+                        })
+                        .collect();
+                    let streaming = capabilities
+                        .iter()
+                        .filter(|(plan, capability)| {
+                            capability.streaming
+                                && assets.as_ref().and_then(|assets| assets.get(*plan))
+                                    == Some(&true)
+                        })
+                        .map(|(plan, _)| plan.clone())
+                        .collect::<Vec<_>>();
+                    (assets, streaming, capabilities)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                Ok(
+                    json!({"instances": entries, "plan_assets": assets, "streaming_plans":streaming, "stream_follow":true, "plan_capabilities":capabilities}),
+                )
             }
             ModelRequest::GpuList => self.gpu_list().await,
+            ModelRequest::Prewarm { plan } => self.prewarm(&plan).await,
             ModelRequest::Estimate { plan } => {
                 if !local_model::valid_component(&plan) {
                     return Err("模型计划名无效。".into());
@@ -220,11 +282,39 @@ impl ModelPool {
                 plan,
                 task_id,
                 prompt,
-            } => self.infer(plan, task_id, prompt).await,
+                streaming,
+            } => {
+                let stream = streaming
+                    .as_ref()
+                    .map(|stream| self.streams.insert(stream.attempt))
+                    .transpose()?;
+                let mode = streaming.map(|stream| stream.mode);
+                let result = self
+                    .infer(plan, task_id, prompt, stream.as_deref().zip(mode))
+                    .await;
+                if let Some(stream) = stream {
+                    stream.finish();
+                }
+                result
+            }
+            ModelRequest::StreamEvents { attempt, after } => {
+                let stream = self
+                    .streams
+                    .get(attempt)
+                    .ok_or("流式任务尚未登记或已清理。")?;
+                let batch = stream.batch(after).await?;
+                Ok(json!({"events":batch.events, "finished":batch.finished}))
+            }
         }
     }
 
-    async fn infer(&self, plan: String, task_id: String, prompt: String) -> Result<Value, String> {
+    async fn infer(
+        &self,
+        plan: String,
+        task_id: String,
+        prompt: String,
+        streaming: Option<(&Stream, platform_node_link::web::Mode)>,
+    ) -> Result<Value, String> {
         if !local_model::valid_component(&plan)
             || !uuid::Uuid::parse_str(&task_id).is_ok_and(|id| id.to_string() == task_id)
             || prompt.trim().is_empty()
@@ -232,6 +322,7 @@ impl ModelPool {
         {
             return Err("模型计划名、任务 UUID 或提示内容无效。".into());
         }
+        let generation_policy = crate::generation_policy::load(&self.paths)?;
         let (slot, slot_id, mut cancel) = {
             // Serialize estimate -> fresh sample -> atomic group reservation.
             // HTTP generation remains outside this guard.
@@ -241,24 +332,33 @@ impl ModelPool {
             } else {
                 Some(self.prepare(&plan).await?)
             };
+            if streaming.is_some_and(|(_, mode)| {
+                !prepared
+                    .as_ref()
+                    .map(|(spec, ..)| spec.supports_web_mode(mode))
+                    .unwrap_or_else(|| {
+                        self.registry()
+                            .entries
+                            .get(&plan)
+                            .is_some_and(|entry| entry.slot.spec.supports_web_mode(mode))
+                    })
+            }) {
+                return Err("当前节点计划不支持此流式模式，任务未执行。".into());
+            }
             self.admit(&plan, &task_id, prepared)?
         };
         let mut shutdown = self.shutdown.subscribe();
         let mut closing = slot.closing.subscribe();
-        let mut legacy_cancel = cancel.clone();
         let result = tokio::select! {
             biased;
             _ = requested(&mut shutdown) => Err("节点正在停止。".into()),
             _ = requested(&mut closing) => Err("实例正在停止。".into()),
-            _ = requested(&mut legacy_cancel), if slot.spec.parallel_slots == 1 => {
-                Err("请求已取消，单路实例正在停止。".into())
-            }
             result = async {
                 let (runner, instance_id) = self.ready_runner(&plan, &slot).await?;
                 if *slot.closing.borrow() || *self.shutdown.borrow() {
                     return Err("实例正在停止。".into());
                 }
-                let answer = runner.run_task(&slot.spec, slot_id, &prompt, &mut cancel).await?;
+                let answer = runner.run_task(&slot.spec, slot_id, &prompt, &mut cancel, streaming, &generation_policy).await?;
                 Ok((instance_id, answer))
             } => result,
         };
@@ -282,23 +382,62 @@ impl ModelPool {
                 Ok(json!({"task_id":task_id,"instance_id":instance_id,"answer":answer}))
             }
             Err(error) => {
-                let should_stop = {
-                    let mut registry = self.registry();
-                    registry.entries.get_mut(&plan).is_some_and(|entry| {
-                        if !Arc::ptr_eq(&entry.slot, &slot) || entry.unloading {
-                            return false;
-                        }
-                        entry.unloading = true;
-                        slot.closing.send_replace(true);
-                        true
-                    })
-                };
-                if should_stop {
-                    self.unload(&plan, &slot).await?;
-                }
+                self.stop_failed(&plan, &slot).await?;
                 Err(error)
             }
         }
+    }
+
+    async fn prewarm(&self, plan: &str) -> Result<Value, String> {
+        if !local_model::valid_component(plan) {
+            return Err("模型计划名无效。".into());
+        }
+        let slot = {
+            let _guard = self.admission.lock().await;
+            let prepared = if self.registry().entries.contains_key(plan) {
+                None
+            } else {
+                Some(self.prepare(plan).await?)
+            };
+            let mut registry = self.registry();
+            if *self.shutdown.borrow() {
+                return Err("节点正在停止。".into());
+            }
+            let entry = self.ensure_entry(&mut registry, plan, prepared)?;
+            entry.keep_warm_until = Some(Instant::now() + Duration::from_secs(15));
+            entry.slot.clone()
+        };
+        if let Err(error) = self.ready_runner(plan, &slot).await {
+            self.stop_failed(plan, &slot).await?;
+            return Err(error);
+        }
+        if let Some(entry) = self.registry().entries.get_mut(plan) {
+            if Arc::ptr_eq(&entry.slot, &slot) {
+                entry.keep_warm_until = Some(Instant::now() + Duration::from_secs(15));
+                if entry.active.is_empty() {
+                    entry.idle_since.get_or_insert_with(Instant::now);
+                }
+            }
+        }
+        Ok(json!({"plan": plan, "ready": true}))
+    }
+
+    async fn stop_failed(&self, plan: &str, slot: &Arc<Slot>) -> Result<(), String> {
+        let should_stop = {
+            let mut registry = self.registry();
+            registry.entries.get_mut(plan).is_some_and(|entry| {
+                if !Arc::ptr_eq(&entry.slot, slot) || entry.unloading {
+                    return false;
+                }
+                entry.unloading = true;
+                slot.closing.send_replace(true);
+                true
+            })
+        };
+        if should_stop {
+            self.unload(plan, slot).await?;
+        }
+        Ok(())
     }
 
     async fn prepare(
@@ -306,7 +445,7 @@ impl ModelPool {
         plan: &str,
     ) -> Result<(ModelSpec, Assets, Placement, HardwareSnapshotV1, Sample), String> {
         let paths = self.paths.clone();
-        let plan_path = paths.state.join("model-plans").join(format!("{plan}.json"));
+        let plan = plan.to_owned();
         let instances: Vec<_> = self
             .registry()
             .entries
@@ -314,8 +453,7 @@ impl ModelPool {
             .map(|entry| entry.view.clone())
             .collect();
         tokio::task::spawn_blocking(move || {
-            let spec = private_fs::read_json::<ModelSpec>(&plan_path)?
-                .ok_or("节点未配置该本机模型计划。")?;
+            let spec = local_model::local_plan(&paths, &plan)?;
             let assets = spec.verify(&paths)?;
             let (hardware, mut reading) = resource_plan::sample()?;
             for instance in &instances {
@@ -357,6 +495,30 @@ impl ModelPool {
         if registry.seen_tasks.len() >= MAX_TASK_IDS {
             return Err("本机任务记录达到上限，请维护后重启节点。".into());
         }
+        let entry = self.ensure_entry(&mut registry, plan, prepared)?;
+        let slot_id = (0..entry.slot.spec.parallel_slots)
+            .find(|id| !entry.active.contains_key(id))
+            .ok_or("实例并发槽位已满，请稍后重新调度。")?;
+        let (sender, receiver) = watch::channel(false);
+        entry.active.insert(
+            slot_id,
+            ActiveTask {
+                id: task_id.to_owned(),
+                cancel: sender,
+            },
+        );
+        entry.idle_since = None;
+        let slot = entry.slot.clone();
+        registry.seen_tasks.insert(task_id.to_owned());
+        Ok((slot, slot_id, receiver))
+    }
+
+    fn ensure_entry<'a>(
+        &self,
+        registry: &'a mut Registry,
+        plan: &str,
+        prepared: Option<(ModelSpec, Assets, Placement, HardwareSnapshotV1, Sample)>,
+    ) -> Result<&'a mut Entry, String> {
         if !registry.entries.contains_key(plan) {
             if registry.entries.len() >= MAX_INSTANCES {
                 return Err("本机实例数达到上限。".into());
@@ -401,6 +563,9 @@ impl ModelPool {
                     idle_since: None,
                     unloading: false,
                     calibration_error: None,
+                    keep_warm_until: None,
+                    load_duration_ms: None,
+                    reserved_at: Instant::now(),
                 },
             );
         }
@@ -414,21 +579,7 @@ impl ModelPool {
         {
             return Err("实例正忙或处于隔离状态，请稍后重新调度。".into());
         }
-        let slot_id = (0..entry.slot.spec.parallel_slots)
-            .find(|id| !entry.active.contains_key(id))
-            .ok_or("实例并发槽位已满，请稍后重新调度。")?;
-        let (sender, receiver) = watch::channel(false);
-        entry.active.insert(
-            slot_id,
-            ActiveTask {
-                id: task_id.to_owned(),
-                cancel: sender,
-            },
-        );
-        entry.idle_since = None;
-        let slot = entry.slot.clone();
-        registry.seen_tasks.insert(task_id.to_owned());
-        Ok((slot, slot_id, receiver))
+        Ok(entry)
     }
 
     async fn ready_runner(
@@ -456,6 +607,8 @@ impl ModelPool {
             }
             if let Some(entry) = self.registry().entries.get_mut(plan) {
                 entry.view = runtime.instance.clone();
+                entry.load_duration_ms =
+                    u64::try_from(entry.reserved_at.elapsed().as_millis()).ok();
             }
         }
         let runner = runtime.runner.as_mut().ok_or("模型运行器尚未就绪。")?;
@@ -639,7 +792,11 @@ impl ModelPool {
                 if !entry.active.is_empty()
                     || entry.unloading
                     || !Arc::ptr_eq(&entry.slot, &slot)
-                    || (alive && !entry.idle_expired())
+                    || (alive
+                        && (entry
+                            .keep_warm_until
+                            .is_some_and(|until| until > Instant::now())
+                            || !entry.idle_expired()))
                 {
                     continue;
                 }

@@ -10,6 +10,10 @@ struct Capabilities {
     local_model_pool: bool,
     local_resource_estimation: bool,
     local_gpu_group_placement: bool,
+    scheduler_connection: bool,
+    scheduled_streaming: bool,
+    model_download: bool,
+    repetition_guard: bool,
     node_registration: bool,
     platform_tasks: bool,
     model_management: bool,
@@ -44,11 +48,17 @@ pub(super) fn run(data_dir: Option<std::path::PathBuf>, json: bool) -> Result<()
             local_model_pool: true,
             local_resource_estimation: true,
             local_gpu_group_placement: true,
+            scheduler_connection: true,
+            scheduled_streaming: true,
+            model_download: true,
+            repetition_guard: true,
+            // A node can join a configured scheduler. This does not create
+            // an account or register a worker with an external platform.
             node_registration: false,
             platform_tasks: false,
-            model_management: false,
-            multi_model_scheduling: false,
-            idle_unload: false,
+            model_management: true,
+            multi_model_scheduling: true,
+            idle_unload: true,
         },
         planned_directories: paths,
         hardware,
@@ -97,5 +107,5 @@ fn print_report(report: &Report) {
         "数据目录（本次诊断不创建）：{}",
         report.planned_directories.state.display()
     );
-    println!("当前阶段：本机多模型、资源估算及 GPU 组加载；平台注册和远程任务尚未接入。");
+    println!("使用 compute-node connect 连接调度器。请在调度器上查看节点是否可接单。");
 }
