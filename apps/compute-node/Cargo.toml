@@ -1,8 +1,8 @@
 [package]
 name = "compute-node"
-version = "0.1.0"
+version = "0.2.13"
 edition = "2021"
-description = "Compute platform compute node"
+description = "Linux GPU worker for Platform Node"
 license = "MIT"
 publish = false
 

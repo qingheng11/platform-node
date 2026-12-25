@@ -77,7 +77,7 @@ pub fn check_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn open_file(path: &Path, create: bool) -> Result<File, String> {
+pub(super) fn open_file(path: &Path, create: bool) -> Result<File, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(create)
@@ -99,9 +99,20 @@ fn open_file(path: &Path, create: bool) -> Result<File, String> {
 }
 
 pub fn lock(path: &Path, wait: bool) -> Result<File, String> {
+    lock_for(
+        path,
+        if wait {
+            Duration::from_secs(5)
+        } else {
+            Duration::ZERO
+        },
+    )
+}
+
+pub(super) fn lock_for(path: &Path, duration: Duration) -> Result<File, String> {
     check_directory(path.parent().ok_or("锁文件路径无效。")?)?;
     let file = open_file(path, true)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + duration;
     loop {
         // SAFETY: this is a valid owned file descriptor; no pointers are passed.
         let result = unsafe {
@@ -115,15 +126,21 @@ pub fn lock(path: &Path, wait: bool) -> Result<File, String> {
         if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
             return Err(format!("锁定节点状态失败：{error}"));
         }
-        if !wait || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err("节点已在运行，或节点配置正被其他进程使用。".into());
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(if duration > Duration::from_secs(5) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(20)
+        });
     }
 }
 
+pub(super) const STATE_JSON_LIMIT: u64 = 65_536;
+
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
-    read_json_bounded(path, 65_536)
+    read_json_bounded(path, STATE_JSON_LIMIT)
 }
 
 pub fn read_json_bounded<T: DeserializeOwned>(

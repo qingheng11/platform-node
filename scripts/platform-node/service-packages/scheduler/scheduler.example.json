@@ -1,5 +1,7 @@
 {
   "state_dir": "/home/compute/.local/state/compute-scheduler",
+  "model_registration": "manual",
+  "runtime_ticket_authorization": "pinned_variants",
   "remote": {
     "listen": "127.0.0.1:8743",
     "ca_certificate": "/home/compute/.config/compute-scheduler/pki/ca.pem",

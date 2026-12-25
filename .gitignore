@@ -15,3 +15,11 @@ __pycache__/
 *.safetensors
 *.zip
 *.tar.gz
+*.private.json
+*.pfx
+*.p12
+.env.*
+/state/
+/model-sources/
+/model-plans/
+/web-admissions/

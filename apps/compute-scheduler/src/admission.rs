@@ -17,6 +17,15 @@ pub struct Journal(PathBuf);
 pub struct Admission {
     pub request_sha256: String,
     pub terminal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<AdmissionPhase>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionPhase {
+    Queued,
+    Dispatching,
 }
 
 impl Journal {
@@ -63,9 +72,11 @@ impl Journal {
         if data.len() > 16_384 {
             return Err(io::Error::other("web admission record too large"));
         }
-        serde_json::from_slice(&data)
-            .map(Some)
-            .map_err(io::Error::other)
+        let record: Admission = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        if record.terminal.is_some() && record.phase.is_some() {
+            return Err(io::Error::other("contradictory web admission state"));
+        }
+        Ok(Some(record))
     }
 
     pub fn write(&self, id: Uuid, entry: &Admission) -> io::Result<()> {

@@ -94,7 +94,7 @@ def main():
                                                      start_new_session=True)
 
         def call(command, *args, prompt=None):
-            return invoke(scheduler, command, directory, *args, prompt=prompt)
+            return invoke(scheduler, command, directory, *args, "--json", prompt=prompt)
 
         def submit(plan):
             task = identifier()

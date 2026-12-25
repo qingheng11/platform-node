@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 
@@ -96,8 +97,56 @@ def service_environment(path, keys):
     return result
 
 
+def installed_binary(role):
+    settings = Path.home() / ".config/compute-service-cli" / f"{role}.json"
+    if not settings.exists():
+        return
+    if settings.is_symlink():
+        raise ValueError(f"命令配置路径无效 {settings}。")
+    binary = Path(json.loads(settings.read_text(encoding="utf-8"))["binary"])
+    if (not binary.is_absolute() or binary.name != role
+            or not binary.is_relative_to(Path.home())
+            or binary.resolve() != binary
+            or not binary.is_file() or binary.stat().st_uid != os.getuid()):
+        raise ValueError(f"已登记的程序路径无效 {binary}。")
+    print(binary)
+
+
+def manage_service(args, role):
+    action, *options = args
+    if action in {"-h", "--help"}:
+        selector = "[--gateway]" if role == "compute-scheduler" else "[--connection]"
+        print(f"{role} service start|stop|restart|status|enable|disable|logs {selector}")
+        print("logs 可附加 --follow。enable/disable 只管理开机启动。")
+        return 0
+    selection = "--gateway" if role == "compute-scheduler" else "--connection"
+    if action not in {"start", "stop", "restart", "status", "enable", "disable", "logs"}:
+        raise ValueError("请输入 service --help 查看服务命令。")
+    if len(options) != len(set(options)) or any(
+        opt != selection and (action != "logs" or opt != "--follow") for opt in options
+    ):
+        raise ValueError("服务选项无效，请执行 service --help。")
+    if role == "compute-scheduler":
+        unit = "compute-experience-gateway.service" if selection in options else "compute-scheduler.service"
+    else:
+        unit = "compute-node-connect.service" if selection in options else "compute-node.service"
+    if action == "logs":
+        cmd = ["journalctl", "--user", "-u", unit, "-n", "60", "--no-pager"]
+        if "--follow" in options:
+            cmd.append("--follow")
+    else:
+        if action in {"start", "restart", "enable"}:
+            result = subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+            if result.returncode:
+                return result.returncode
+        cmd = ["systemctl", "--user", action, unit]
+        if action == "status":
+            cmd.append("--no-pager")
+    return subprocess.run(cmd, check=False).returncode
+
+
 def scheduler_args(args, home, config):
-    if not args or args[0] not in {"status", "task", "submit", "submit-web"}:
+    if not args or args[0] not in {"status", "task", "submit", "submit-web", "plan", "node", "catalog", "model"}:
         return args
     if len(args) > 1 and Path(args[1]).is_absolute():
         return args  # Existing commands can still select their own state directory.
@@ -119,9 +168,14 @@ def main():
     settings = json.loads((home / ".config/compute-service-cli" / f"{role}.json").read_text(encoding="utf-8"))
     binary = settings["binary"]
     args = sys.argv[1:]
+    if args[:1] == ["service"]:
+        return manage_service(args[1:] or ["--help"], role)
     if args and args[0] in {"-h", "--help", "--version"}:
         if role == "compute-scheduler" and args[0] != "--version":
-            print("已安装的命令可省略状态目录，例如 compute-scheduler status 或 compute-scheduler task <任务UUID>。", flush=True)
+            print("已安装的命令可省略状态目录，例如 compute-scheduler status、model list、node list。查询末尾加 --json 可供脚本读取。", flush=True)
+        if args[0] != "--version":
+            manage_service(["--help"], role)
+            sys.stdout.flush()
         os.execv(binary, [binary, *args])
     if role == "compute-scheduler":
         args = scheduler_args(args, home, settings.get("scheduler_config"))
@@ -142,7 +196,9 @@ if __name__ == "__main__":
     try:
         if Path(sys.argv[0]).name == "cli.py" and sys.argv[1:2] == ["--register"]:
             register(*sys.argv[2:])
+        elif Path(sys.argv[0]).name == "cli.py" and sys.argv[1:2] == ["--installed-binary"]:
+            installed_binary(sys.argv[2])
         else:
-            main()
+            sys.exit(main())
     except (OSError, ValueError, KeyError) as error:
         sys.exit(f"{Path(sys.argv[0]).name}：{error}")

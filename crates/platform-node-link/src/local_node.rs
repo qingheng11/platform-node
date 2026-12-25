@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::{
@@ -41,6 +41,10 @@ pub struct Model {
     pub slots_total: usize,
     pub unloading: bool,
     pub calibration_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,13 +63,46 @@ pub struct Inventory {
     pub run: Run,
     pub models: Vec<Model>,
     pub gpus: Vec<Gpu>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_assets: Option<BTreeMap<String, bool>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streaming_plans: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_capabilities: BTreeMap<String, crate::web::ModelCapabilities>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream_follow: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct StreamBatch {
+    pub events: Vec<crate::web::Event>,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Answer {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_text: Option<String>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
+    /// Runner finish reason, or `repetition` when the node guard stops decoding.
+    /// Absence keeps older node receipts compatible; it does not imply natural completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// `known` only when both authoritative token counts were returned.
+    /// Interrupted decoding may legitimately return null counts and `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_status: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +119,12 @@ pub enum Failure {
     Rejected(String),
     Unknown(String),
     Cancelled { execution_started: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PullOutcome {
+    Ready,
+    RuntimeTicketRequired,
 }
 
 impl LocalNode {
@@ -108,6 +151,13 @@ impl LocalNode {
         #[derive(Deserialize)]
         struct Models {
             instances: Vec<Model>,
+            plan_assets: Option<BTreeMap<String, bool>>,
+            #[serde(default)]
+            streaming_plans: Vec<String>,
+            #[serde(default)]
+            plan_capabilities: BTreeMap<String, crate::web::ModelCapabilities>,
+            #[serde(default)]
+            stream_follow: bool,
         }
         #[derive(Deserialize)]
         struct Gpus {
@@ -134,6 +184,10 @@ impl LocalNode {
             run,
             models: models.instances,
             gpus: gpus.gpus,
+            plan_assets: models.plan_assets,
+            streaming_plans: models.streaming_plans,
+            plan_capabilities: models.plan_capabilities,
+            stream_follow: models.stream_follow,
         })
     }
 
@@ -153,18 +207,98 @@ impl LocalNode {
             .map_err(|_| format!("节点库存格式无效（{}）。", args.join(" ")))
     }
 
-    pub async fn generate(
+    pub async fn prewarm(&self, plan: &str, run: Uuid) -> Result<(), String> {
+        self.query::<serde_json::Value>(
+            &["model-prewarm", plan, "--expected-run", &run.to_string()],
+            Duration::from_secs(905),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn pull(&self, plan: &str, received_recipe: bool) -> Result<PullOutcome, String> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            plan: String,
+            status: String,
+        }
+
+        let command = if received_recipe {
+            "pull-received"
+        } else {
+            "pull"
+        };
+        let output = timeout(
+            Duration::from_secs(6 * 60 * 60),
+            self.command(&[command, plan]).output(),
+        )
+        .await
+        .map_err(|_| "节点制品准备超时。")?
+        .map_err(|error| format!("无法执行节点制品准备（{error}）"))?;
+        if !output.status.success() {
+            return Err(format!("节点制品准备失败（{}）。", output.status));
+        }
+        let receipt: Receipt =
+            serde_json::from_slice(&output.stdout).map_err(|_| "节点制品准备回执格式无效。")?;
+        match (receipt.plan == plan, receipt.status.as_str()) {
+            (true, "ready") => Ok(PullOutcome::Ready),
+            (true, "runtime_ticket_required") if received_recipe => {
+                Ok(PullOutcome::RuntimeTicketRequired)
+            }
+            _ => Err("节点制品准备回执与计划不符。".into()),
+        }
+    }
+
+    pub async fn stream_events(
+        &self,
+        attempt: Uuid,
+        after: u64,
+        run: Uuid,
+    ) -> Result<Vec<crate::web::Event>, String> {
+        self.stream_batch(attempt, after, run)
+            .await
+            .map(|batch| batch.events)
+    }
+
+    pub async fn stream_batch(
+        &self,
+        attempt: Uuid,
+        after: u64,
+        run: Uuid,
+    ) -> Result<StreamBatch, String> {
+        self.query::<StreamBatch>(
+            &[
+                "model-stream-events",
+                &attempt.to_string(),
+                &after.to_string(),
+                "--expected-run",
+                &run.to_string(),
+            ],
+            Duration::from_secs(6),
+        )
+        .await
+    }
+
+    async fn generate(
         &self,
         plan: &str,
         id: Uuid,
         prompt: &str,
-        run: Option<Uuid>,
+        run: Uuid,
+        streaming: Option<(Uuid, crate::web::Mode)>,
     ) -> Result<Output, Failure> {
         let output = timeout(Duration::from_secs(905), async {
-            let mut command = self.command(&["model-run-stdin", plan, &id.to_string()]);
-            if let Some(run) = run {
-                command.arg("--expected-run").arg(run.to_string());
-            }
+            let mut command = match streaming {
+                Some((attempt, mode)) => self.command(&[
+                    "model-run-stream-stdin",
+                    plan,
+                    &id.to_string(),
+                    &attempt.to_string(),
+                    mode.as_str(),
+                ]),
+                None => self.command(&["model-run-stdin", plan, &id.to_string()]),
+            };
+            command.arg("--expected-run").arg(run.to_string());
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -209,13 +343,14 @@ impl LocalNode {
         prompt: &str,
         run: Uuid,
         mut cancel: watch::Receiver<bool>,
+        streaming: Option<(Uuid, crate::web::Mode)>,
     ) -> Result<Output, Failure> {
         if *cancel.borrow() {
             return Err(Failure::Cancelled {
                 execution_started: false,
             });
         }
-        let result = self.generate(plan, id, prompt, Some(run));
+        let result = self.generate(plan, id, prompt, run, streaming);
         tokio::pin!(result);
         let cancelled = tokio::select! {
             answer = &mut result => return answer,
@@ -292,6 +427,61 @@ fn classify_error(message: String) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_answers_preserve_zero_counts_without_claiming_stop_metadata() {
+        let answer: Answer = serde_json::from_value(serde_json::json!({
+            "text":"legacy", "input_tokens":0, "output_tokens":0
+        }))
+        .unwrap();
+        assert_eq!(answer.input_tokens, Some(0));
+        assert_eq!(answer.output_tokens, Some(0));
+        assert!(answer.stop_reason.is_none());
+        assert!(answer.usage_status.is_none());
+        let serialized = serde_json::to_value(answer).unwrap();
+        assert!(serialized.get("stop_reason").is_none());
+        assert!(serialized.get("usage_status").is_none());
+        assert_eq!(serialized["input_tokens"], 0);
+    }
+
+    #[test]
+    fn guarded_answers_keep_unknown_usage_and_stop_reason_on_roundtrip() {
+        let answer: Answer = serde_json::from_value(serde_json::json!({
+            "text":"accepted partial answer", "reasoning_text":"accepted reasoning",
+            "input_tokens":null, "output_tokens":null,
+            "stop_reason":"repetition", "usage_status":"unknown"
+        }))
+        .unwrap();
+        assert_eq!(answer.stop_reason.as_deref(), Some("repetition"));
+        assert_eq!(answer.usage_status.as_deref(), Some("unknown"));
+        let serialized = serde_json::to_value(answer).unwrap();
+        assert!(serialized["input_tokens"].is_null());
+        assert!(serialized["output_tokens"].is_null());
+        assert_eq!(serialized["stop_reason"], "repetition");
+        assert_eq!(serialized["usage_status"], "unknown");
+    }
+
+    #[test]
+    fn legacy_snapshots_and_batches_do_not_claim_continuous_support_or_completion() {
+        let old = serde_json::json!({"run":{"installation_id":Uuid::new_v4(),
+            "run_id":Uuid::new_v4(), "generation":1}, "models":[], "gpus":[]});
+        let mut inventory: Inventory = serde_json::from_value(old).unwrap();
+        assert!(!inventory.stream_follow);
+        assert!(serde_json::to_value(&inventory)
+            .unwrap()
+            .get("stream_follow")
+            .is_none());
+        inventory.stream_follow = true;
+        assert_eq!(
+            serde_json::to_value(inventory).unwrap()["stream_follow"],
+            true
+        );
+
+        let batch: StreamBatch = serde_json::from_str(r#"{"events":[]}"#).unwrap();
+        assert!(!batch.finished);
+        let batch: StreamBatch = serde_json::from_str(r#"{"events":[],"finished":true}"#).unwrap();
+        assert!(batch.finished);
+    }
 
     #[test]
     fn retry_only_for_known_pre_admission_errors() {

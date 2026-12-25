@@ -1,0 +1,15 @@
+[Unit]
+Description=Compute online experience gateway
+After=compute-scheduler.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=COMPUTE_GATEWAY_CONFIG=%h/.config/compute-scheduler/gateway.json
+EnvironmentFile=-%h/.config/compute-scheduler/service.env
+ExecStart=%h/.local/lib/compute-scheduler/compute-scheduler gateway ${COMPUTE_GATEWAY_CONFIG}
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

@@ -35,7 +35,7 @@ def main():
     owned_instance_id = None
 
     def call(*arguments, allow_error=False):
-        p = subprocess.run([str(node), *arguments, "--json"], capture_output=True, text=True, timeout=900)
+        p = subprocess.run(["bash", str(node), *arguments, "--json"], capture_output=True, text=True, timeout=900)
         if p.returncode:
             if allow_error:
                 return p
@@ -103,7 +103,7 @@ def main():
         report["stage"]="four_slots"
         for i in range(4):
             task = str(uuid4())
-            child = subprocess.Popen([str(node), "model-run", args.plan, task,
+            child = subprocess.Popen(["bash", str(node), "model-run", args.plan, task,
                 f"List at least 750 consecutive integers starting at {i*1000}, separated by commas. No ellipsis.", "--json"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             jobs.append((task, child))

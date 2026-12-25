@@ -10,7 +10,7 @@ use iroh::{
     Watcher,
 };
 use platform_node_link::{
-    local_node::{Output, Run},
+    local_node::{LocalNode, Output, Run},
     receive, web, IO_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,12 @@ use tokio::{io::AsyncWriteExt, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 const MAX_RESULTS: usize = 256;
+
+#[path = "web_result/follow.rs"]
+mod follow;
+#[cfg(test)]
+#[path = "web_result/follow_tests.rs"]
+mod follow_tests;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +63,33 @@ struct Cache {
     run: Option<Run>,
     available: bool,
     results: HashMap<Uuid, Record>,
+    streams: HashMap<Uuid, StreamRecord>,
+}
+
+struct StreamRecord {
+    task: Uuid,
+    browser: String,
+    key: [u8; 32],
+    run: Run,
+    node: LocalNode,
+    used: HashMap<Uuid, u64>,
+    finished: Option<Instant>,
+}
+
+struct StreamLease {
+    task: Uuid,
+    attempt: Uuid,
+    node: LocalNode,
+    run: Run,
+    expires: u64,
+    deadline: Instant,
+}
+
+impl StreamRecord {
+    fn retained(&self) -> bool {
+        self.finished
+            .is_none_or(|finished| finished.elapsed() < web::RESULT_TTL)
+    }
 }
 
 struct Record {
@@ -136,11 +169,79 @@ impl Service {
         if let Some(run) = run.filter(|run| cache.run.as_ref() != Some(*run)) {
             cache.run = Some(run.clone());
             cache.results.clear();
+            cache.streams.clear();
         }
         cache.available = available;
+        if !available {
+            cache.streams.clear();
+        }
         cache
             .results
             .retain(|_, record| record.expires > Instant::now());
+        cache.streams.retain(|_, stream| stream.retained());
+    }
+
+    pub fn start_stream(&self, assignment: &platform_node_link::Assignment, node: &LocalNode) {
+        let Some((grant, stream)) = assignment.web.as_ref().zip(assignment.streaming.as_ref())
+        else {
+            return;
+        };
+        let mut cache = self.cache.lock().unwrap();
+        if cache.available && cache.run.as_ref() == Some(&assignment.run) {
+            cache.streams.retain(|_, stream| stream.retained());
+            // Bound retained attempts separately from active executions.
+            if cache.streams.len() >= MAX_RESULTS {
+                if let Some(oldest) = cache
+                    .streams
+                    .iter()
+                    .filter_map(|(id, stream)| stream.finished.map(|finished| (*id, finished)))
+                    .min_by_key(|(_, finished)| *finished)
+                    .map(|(id, _)| id)
+                {
+                    cache.streams.remove(&oldest);
+                } else {
+                    return;
+                }
+            }
+            cache.streams.insert(
+                assignment.attempt,
+                StreamRecord {
+                    task: assignment.id,
+                    browser: grant.browser_endpoint_id.clone(),
+                    key: stream.key,
+                    run: assignment.run.clone(),
+                    node: node.clone(),
+                    used: HashMap::new(),
+                    finished: None,
+                },
+            );
+        }
+    }
+
+    pub fn finish_stream(&self, attempt: Uuid) {
+        if let Some(stream) = self.cache.lock().unwrap().streams.get_mut(&attempt) {
+            stream.finished.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn has_active_stream(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap()
+            .streams
+            .values()
+            .any(|stream| stream.finished.is_none())
+    }
+
+    pub fn stream_attempts(&self) -> Vec<Uuid> {
+        self.cache
+            .lock()
+            .unwrap()
+            .streams
+            .iter()
+            .filter(|(_, stream)| stream.finished.is_none())
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     pub fn save(&self, run: &Run, attempt: Uuid, grant: web::Grant, output: Output) {
@@ -194,8 +295,8 @@ impl Service {
 
     pub async fn listen(self: &Arc<Self>) -> Result<(), String> {
         let mut connections = JoinSet::new();
-        // Each connection consumes one stream. Reconnection with the same peer and
-        // unexpired task grant re-reads the stored result without running the model.
+        // One request per connection; continuous reads send many bounded frames.
+        // Disconnecting a reader never cancels or restarts model execution.
         loop {
             tokio::select! {
                 incoming = self.endpoint.accept() => {
@@ -204,16 +305,22 @@ impl Service {
                     let service = Arc::clone(self);
                     connections.spawn(async move {
                         let Ok(Ok(connection)) = timeout(IO_TIMEOUT, incoming).await else { return; };
-                        let _ = timeout(IO_TIMEOUT, async {
-                            let (mut send, mut recv) = connection.accept_bi().await.ok()?;
-                            let attach = receive(&mut recv, web::FRAME_MAX).await.ok()?;
-                            let response = service.response(attach, &connection.remote_id().to_string());
-                            send.write_u32(response.len() as u32).await.ok()?;
-                            send.write_all(&response).await.ok()?;
-                            send.finish().ok()?;
-                            let _ = connection.closed().await;
-                            Some(())
-                        }).await;
+                        let Ok(Ok((mut send, mut recv))) = timeout(IO_TIMEOUT, connection.accept_bi()).await else { return; };
+                        let Ok(Ok(request)) = timeout(IO_TIMEOUT, receive(&mut recv, web::FRAME_MAX)).await else { return; };
+                        let peer = connection.remote_id().to_string();
+                        let result = tokio::select! {
+                            result = async {
+                                match request {
+                                    web::Read::Result(attach) => Self::write_frame(&mut send, &service.response(attach, &peer)).await,
+                                    web::Read::Stream(attach) => service.read_stream(attach, &peer, &mut send).await,
+                                }
+                            } => result,
+                            _ = connection.closed() => return,
+                        };
+                        if result.is_ok() {
+                            let _ = send.finish();
+                            let _ = timeout(IO_TIMEOUT, connection.closed()).await;
+                        }
                     });
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
@@ -285,6 +392,140 @@ mod tests {
             panic!("browser Relay did not become ready");
         }
         browser.endpoint
+    }
+
+    #[test]
+    #[ignore = "requires an isolated scheduler, gateway and local model"]
+    fn scheduled_iroh_stream() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let var = |key| std::env::var(key).expect(key);
+            let relay = var("COMPUTE_WEB_TEST_RELAY");
+            let gateway = var("COMPUTE_WEB_STREAM_GATEWAY");
+            let pki = PathBuf::from(var("COMPUTE_WEB_STREAM_PKI"));
+            let browser = loopback_endpoint().await;
+            let wrong_peer = loopback_endpoint().await;
+            let endpoint = loopback_endpoint().await;
+            let address = endpoint.addr();
+            let service = Arc::new(Service {
+                target: web::Target { endpoint_id: endpoint.id().to_string(), relay_url: relay },
+                endpoint, relay: None, cache: Mutex::default(),
+            });
+            let node = LocalNode {
+                id: "gpu-test".into(),
+                binary: var("COMPUTE_WEB_TEST_NODE").into(),
+                config_home: dirs::config_dir().unwrap(),
+                data_dir: var("COMPUTE_WEB_TEST_DATA").into(),
+                plans: Vec::new(),
+            };
+            let config = PathBuf::from(var("COMPUTE_WEB_TEST_NODE_CONFIG"));
+            tokio::spawn(async move {
+                tokio::select! {
+                    result = crate::remote::test_connect(config, &node, &service) => panic!("{result:?}"),
+                    result = service.listen() => panic!("{result:?}"),
+                }
+            });
+            async fn api(gateway: &str, pki: &Path, route: &str, post: Option<Value>) -> Value {
+                let mut cmd = Command::new("curl");
+                cmd.args(["-sS", "--max-time", "8"]);
+                for (option, file) in [("--cacert", "ca.pem"), ("--cert", "backend.pem"), ("--key", "backend.key")] {
+                    cmd.arg(option).arg(pki.join(file));
+                }
+                if let Some(body) = post {
+                    cmd.args(["-H", "Content-Type: application/json", "--data", &body.to_string()]);
+                }
+                let out = cmd.arg(format!("{gateway}{route}")).output().await.unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                serde_json::from_slice(&out.stdout).unwrap()
+            }
+            async fn attach(browser: &Endpoint, target: EndpointAddr, request: &web::StreamRead) -> web::Response {
+                let conn = browser.connect(target, web::ALPN.as_bytes()).await.unwrap();
+                let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+                send(&mut tx, request, web::FRAME_MAX).await.unwrap();
+                tx.finish().unwrap();
+                let response = receive(&mut rx, web::FRAME_MAX).await.unwrap();
+                conn.close(0u32.into(), b"read complete");
+                response
+            }
+            let cap = format!("/v1/models/{}/variants/{}/capabilities", web::STREAM_PILOT_MODEL, web::STREAM_PILOT_VARIANT);
+            timeout(Duration::from_secs(25), async {
+                loop {
+                    if api(&gateway, &pki, &cap, None).await["streaming"] == true { break; }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }).await.unwrap();
+
+            for (mode, cancel) in [(web::Mode::Normal, false), (web::Mode::Thinking, false), (web::Mode::Normal, true)] {
+                let id = Uuid::new_v4();
+                let path = format!("/v1/tasks/{id}");
+                let prompt = if mode == web::Mode::Thinking {
+                    "Solve this problem carefully: three boxes each contain 17 sets of 19 marbles. How many marbles are there? Explain the calculation."
+                } else {
+                    "Write a detailed weekend reading plan with 30 numbered bullet points, each with two complete sentences."
+                };
+                let body = serde_json::json!({"task_id":id, "model_id":web::STREAM_PILOT_MODEL,
+                    "model_variant_id":web::STREAM_PILOT_VARIANT, "browser_endpoint_id":browser.id().to_string(),
+                    "mode":mode, "streaming":true, "prompt":prompt});
+                assert_eq!(api(&gateway, &pki, "/v1/tasks", Some(body.clone())).await["state"], "queued");
+                let mut conflicting = body;
+                conflicting["mode"] = serde_json::json!(if mode == web::Mode::Normal { web::Mode::Thinking } else { web::Mode::Normal });
+                let conflict = api(&gateway, &pki, "/v1/tasks", Some(conflicting)).await;
+                assert_eq!(conflict["error"]["code"], "idempotency_conflict");
+                let mut after = 0;
+                let mut last_ticket = String::new();
+                let mut last_attempt = None;
+                let mut text_events = 0;
+                let mut reasoning_events = 0;
+                let terminal = timeout(Duration::from_secs(120), async {
+                    loop {
+                        let current = api(&gateway, &pki, &path, None).await;
+                        if matches!(current["state"].as_str(), Some("succeeded" | "failed" | "outcome_unknown" | "cancelled")) {
+                            break current;
+                        }
+                        if let Some(route) = current.get("stream_route") {
+                            assert_eq!(current["state"], "running");
+                            let attempt: Uuid = serde_json::from_value(route["attempt_id"].clone()).unwrap();
+                            assert!(last_attempt.replace(attempt).is_none_or(|previous| previous == attempt));
+                            let ticket = route["ticket"].as_str().unwrap();
+                            assert_ne!(ticket, last_ticket);
+                            let request = web::StreamRead::Stream { task_id:id, attempt_id:attempt, ticket:ticket.to_owned(), after };
+                            if last_ticket.is_empty() && !cancel {
+                                assert!(matches!(attach(&wrong_peer, address.clone(), &request).await,
+                                    web::Response::Error { code } if code == "ticket_invalid" || code == "result_unavailable"));
+                            }
+                            last_ticket = ticket.to_owned();
+                            if let web::Response::StreamEvents { events, .. } = attach(&browser, address.clone(), &request).await {
+                                for event in events {
+                                    after += 1;
+                                    assert_eq!(event.sequence, after);
+                                    match event.kind { web::EventKind::TextDelta => text_events += 1, web::EventKind::ReasoningDelta => reasoning_events += 1 }
+                                }
+                                if cancel && after > 0 {
+                                    api(&gateway, &pki, &format!("{path}/cancel"), Some(serde_json::json!({}))).await;
+                                }
+                                let duplicate = attach(&browser, address.clone(), &request).await;
+                                assert!(matches!(duplicate, web::Response::Error { code } if code == "ticket_used" || code == "result_unavailable"));
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                }).await.unwrap();
+                assert!(after > 0, "no live deltas: {terminal}");
+                if cancel {
+                    assert_eq!(terminal["state"], "cancelled");
+                } else {
+                    assert_eq!(terminal["state"], "succeeded");
+                    assert!(terminal["output"]["answer"]["input_tokens"].as_u64().is_some());
+                    assert!(terminal["output"]["answer"]["output_tokens"].as_u64().is_some());
+                    assert!(terminal["output"]["answer"].get("reasoning_text").is_none());
+                    assert_eq!(reasoning_events > 0, mode == web::Mode::Thinking);
+                    if mode == web::Mode::Normal { assert!(text_events > 0); }
+                }
+                println!("mode={} cancel={} text_events={} reasoning_events={} terminal={}",
+                    mode.as_str(), cancel, text_events, reasoning_events, terminal["state"]);
+            }
+            wrong_peer.close().await;
+            browser.close().await;
+        });
     }
 
     #[test]
