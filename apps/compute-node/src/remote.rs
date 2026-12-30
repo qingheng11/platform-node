@@ -9,9 +9,8 @@ use std::{
 };
 
 use crate::{local_model, private_fs, pull, state::Paths, web_result};
-use nvml_wrapper::Nvml;
 use platform_node_link::{
-    local_node::{Answer, Failure, Gpu, Inventory, LocalNode, Output, PullOutcome},
+    local_node::{Answer, Failure, Inventory, LocalNode, Output, PullOutcome},
     receive, send, tls, web, Heartbeat, PrepareSource, PrepareState, PrepareStatus,
     PrepareTicketRequest, Reply, Report, FRAME_LIMIT, HEARTBEAT, IO_TIMEOUT, MAX_IN_FLIGHT,
     VERSION,
@@ -276,35 +275,6 @@ struct Config {
 #[serde(deny_unknown_fields)]
 struct RelayCredential {
     token: String,
-}
-
-pub(super) fn gpu_inventory() -> Result<Vec<Gpu>, String> {
-    // Scheduling only needs NVML device identity and memory. The detailed
-    // daemon diagnostic also scans system facts and per-process memory.
-    let nvml = Nvml::init().map_err(|error| format!("GPU 库存无法初始化 NVML（{error}）。"))?;
-    let count = nvml
-        .device_count()
-        .map_err(|error| format!("读取 GPU 数量失败（{error}）。"))?;
-    let mut gpus = Vec::new();
-    for index in 0..count {
-        let Ok(device) = nvml.device_by_index(index) else {
-            continue;
-        };
-        let memory = device.memory_info().ok().filter(|memory| memory.total > 0);
-        gpus.push(Gpu {
-            index,
-            name: device
-                .name()
-                .unwrap_or_else(|_| format!("NVIDIA GPU {index}")),
-            uuid: device.uuid().ok(),
-            free_bytes: memory.as_ref().map(|memory| memory.free.min(memory.total)),
-            total_bytes: memory.map(|memory| memory.total),
-        });
-    }
-    if count != 0 && gpus.iter().all(|gpu| gpu.free_bytes.is_none()) {
-        return Err("NVML 未返回可用的逐卡显存信息。".into());
-    }
-    Ok(gpus)
 }
 
 pub fn run(config_file: PathBuf, paths: Paths) -> Result<(), String> {

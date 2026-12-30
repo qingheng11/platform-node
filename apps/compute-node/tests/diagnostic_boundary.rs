@@ -8,6 +8,7 @@ use tempfile::TempDir;
 fn command(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_compute-node"));
     command
+        .env_remove("THESIS_GPU_UUID")
         .env("HOME", root.join("home"))
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -73,6 +74,13 @@ fn diagnostics_use_a_separate_namespace_without_changing_user_state() {
         "scheduler_connection",
         "scheduled_streaming",
         "model_download",
+    ] {
+        assert_eq!(
+            result["capabilities"][capability],
+            cfg!(feature = "platform")
+        );
+    }
+    for capability in [
         "repetition_guard",
         "model_management",
         "multi_model_scheduling",
@@ -88,6 +96,27 @@ fn diagnostics_use_a_separate_namespace_without_changing_user_state() {
     );
     assert_eq!(snapshot(root.path()), before);
     assert!(!state.exists());
+}
+
+#[test]
+fn platform_commands_follow_build_features() {
+    let root = TempDir::new().unwrap();
+    let help = command(root.path()).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    for item in ["  connect ", "  pull "] {
+        assert_eq!(help.contains(item), cfg!(feature = "platform"));
+    }
+    assert!(help.contains("  model estimate "));
+    #[cfg(not(feature = "platform"))]
+    for action in ["pull", "pull-received", "connect"] {
+        let output = command(root.path())
+            .args([action, "test"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("未启用平台命令"));
+    }
 }
 
 #[test]

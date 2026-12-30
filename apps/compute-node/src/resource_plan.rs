@@ -96,7 +96,7 @@ pub(super) struct Sample {
 
 pub(super) fn sample() -> Result<(HardwareSnapshotV1, Sample), String> {
     use nvml_wrapper::{enums::device::UsedGpuMemory, Nvml};
-    let hardware = hardware_probe::probe_hardware().map_err(|error| error.to_string())?;
+    let hardware = crate::gpu_scope::hardware()?;
     let mut reading = Sample::default();
     if let Ok(nvml) = Nvml::init() {
         for gpu in &hardware.gpus {
@@ -212,7 +212,11 @@ pub(super) fn plan(
     let (free, host) = available(hardware, reading, instances);
     let mut cards: Vec<_> = free
         .into_iter()
-        .filter(|(id, _)| spec.gpu_uuid.as_ref().is_none_or(|target| target == id))
+        .filter(|(id, _)| {
+            spec.gpu_uuid
+                .as_ref()
+                .is_none_or(|target| target.eq_ignore_ascii_case(id))
+        })
         .collect();
     cards.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if spec.resource_mode == ResourceMode::Manual {
@@ -421,6 +425,12 @@ fn run_fitter(
     cards: &[(String, u64)],
     split: &[u32],
 ) -> Result<String, String> {
+    let visible = cards
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    crate::gpu_scope::validate_plan(Some(&visible))?;
     let log_path = paths
         .logs
         .join(format!("resource-estimate-{}.log", uuid::Uuid::new_v4()));
@@ -437,14 +447,7 @@ fn run_fitter(
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .env("HOME", &paths.runtime)
-        .env(
-            "CUDA_VISIBLE_DEVICES",
-            cards
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
+        .env("CUDA_VISIBLE_DEVICES", visible)
         .env("CUDA_CACHE_DISABLE", "1")
         .env("LD_LIBRARY_PATH", &assets.runtime)
         .current_dir(&assets.runtime)
@@ -673,6 +676,36 @@ mod tests {
             cache_key: None,
             source: "estimated".into(),
         }
+    }
+
+    #[test]
+    fn pin_limits_estimation_and_admission_even_when_other_gpus_have_space() {
+        let mut hw = hardware();
+        let pin = id(1);
+        hw.gpus[1].vram_free_bytes = 4000 * MIB;
+        crate::gpu_scope::restrict_hardware(&mut hw, Some(&pin)).unwrap();
+        let (free, host) = available(&hw, &Sample::default(), &[]);
+        let cards: Vec<_> = free.into_iter().collect();
+        assert_eq!(cards, [(pin.clone(), 4000 * MIB)]);
+        let selected = select(&cards, host, 3, |group| Ok(demand(group, 1000 * MIB))).unwrap();
+        assert_eq!(selected.visible_devices(), pin);
+        assert_eq!(selected.split_mode, "none");
+        assert!(recheck(&selected, &hw, &Sample::default(), &[]).is_ok());
+        assert!(select(&cards, host, 3, |group| Ok(demand(group, 5000 * MIB))).is_err());
+        let other = demand(&[(id(0), 15000 * MIB)], 1000 * MIB);
+        assert!(recheck(&other, &hw, &Sample::default(), &[]).is_err());
+    }
+
+    #[test]
+    fn pin_rejects_missing_and_ambiguous_devices_and_no_pin_keeps_inventory() {
+        let mut hw = hardware();
+        crate::gpu_scope::restrict_hardware(&mut hw, None).unwrap();
+        assert_eq!(hw.gpus.len(), 3);
+        hw.gpus[2].uuid = None;
+        assert!(crate::gpu_scope::restrict_hardware(&mut hw, Some(&id(2))).is_err());
+        let mut hw = hardware();
+        hw.gpus[0].uuid = Some(id(1));
+        assert!(crate::gpu_scope::restrict_hardware(&mut hw, Some(&id(1))).is_err());
     }
 
     #[test]

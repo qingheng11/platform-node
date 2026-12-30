@@ -168,6 +168,7 @@ impl ModelSpec {
             .map_or_else(Default::default, OnlineExperience::capabilities)
     }
 
+    #[cfg(feature = "platform")]
     pub fn supports_web_streaming(&self) -> bool {
         self.capabilities().streaming
     }
@@ -217,6 +218,7 @@ impl ModelSpec {
     }
 
     pub(super) fn validate_template(&self) -> Result<(), String> {
+        crate::gpu_scope::validate_plan(self.gpu_uuid.as_deref())?;
         if self.schema_version != 1
             || ![
                 &self.model_id,
@@ -505,6 +507,12 @@ impl Runner {
         assets: &Assets,
         instance: &mut Instance,
     ) -> Result<Self, String> {
+        let visible = instance
+            .placement
+            .as_ref()
+            .map(Placement::visible_devices)
+            .unwrap_or_else(|| instance.gpu_uuid.clone());
+        crate::gpu_scope::validate_plan(Some(&visible))?;
         let port_reservation =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         let port = port_reservation
@@ -555,14 +563,7 @@ impl Runner {
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("HOME", &paths.runtime)
-            .env(
-                "CUDA_VISIBLE_DEVICES",
-                instance
-                    .placement
-                    .as_ref()
-                    .map(Placement::visible_devices)
-                    .unwrap_or_else(|| instance.gpu_uuid.clone()),
-            )
+            .env("CUDA_VISIBLE_DEVICES", visible)
             .env("LD_LIBRARY_PATH", &assets.runtime)
             .env("CUDA_CACHE_DISABLE", "1")
             .current_dir(&assets.runtime)
@@ -947,10 +948,13 @@ impl RunnerConnection {
 fn runner_client_builder() -> reqwest::ClientBuilder {
     // iroh enables reqwest's rustls-no-provider feature in this binary.
     // Reqwest initializes its TLS backend even for a loopback HTTP client.
-    static PROVIDER: std::sync::Once = std::sync::Once::new();
-    PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    #[cfg(feature = "platform")]
+    {
+        static PROVIDER: std::sync::Once = std::sync::Once::new();
+        PROVIDER.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
     Client::builder()
 }
 

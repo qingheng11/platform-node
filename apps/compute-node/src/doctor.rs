@@ -1,4 +1,4 @@
-use hardware_probe::{probe_hardware, HardwareSnapshotV1};
+use hardware_probe::HardwareSnapshotV1;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -34,7 +34,8 @@ struct Report {
 
 pub(super) fn run(data_dir: Option<std::path::PathBuf>, json: bool) -> Result<(), String> {
     let paths = crate::state::resolve(data_dir)?;
-    let hardware = probe_hardware().map_err(|error| format!("硬件诊断失败：{error}"))?;
+    let hardware =
+        crate::gpu_scope::hardware().map_err(|error| format!("硬件诊断失败：{error}"))?;
     let report = Report {
         schema_version: 1,
         edition: "platform_node",
@@ -47,10 +48,10 @@ pub(super) fn run(data_dir: Option<std::path::PathBuf>, json: bool) -> Result<()
             local_model_check: true,
             local_model_pool: true,
             local_resource_estimation: true,
-            local_gpu_group_placement: true,
-            scheduler_connection: true,
-            scheduled_streaming: true,
-            model_download: true,
+            local_gpu_group_placement: crate::gpu_scope::pinned()?.is_none(),
+            scheduler_connection: cfg!(feature = "platform"),
+            scheduled_streaming: cfg!(feature = "platform"),
+            model_download: cfg!(feature = "platform"),
             repetition_guard: true,
             // A node can join a configured scheduler. This does not create
             // an account or register a worker with an external platform.
@@ -107,5 +108,6 @@ fn print_report(report: &Report) {
         "数据目录（本次诊断不创建）：{}",
         report.planned_directories.state.display()
     );
+    #[cfg(feature = "platform")]
     println!("使用 compute-node connect 连接调度器。请在调度器上查看节点是否可接单。");
 }

@@ -711,7 +711,7 @@ impl ModelPool {
 
     async fn gpu_list(&self) -> Result<Value, String> {
         let (hardware, gpu_processes) = tokio::task::spawn_blocking(|| {
-            let snapshot = hardware_probe::probe_hardware().map_err(|error| error.to_string())?;
+            let snapshot = crate::gpu_scope::hardware()?;
             let nvml = Nvml::init().ok();
             let processes: BTreeMap<_, _> = snapshot
                 .gpus

@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>推理调度实验室</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#152f37;--muted:#536c73;--green:#006c59;--edge:#dce5e3;--paper:#fff;--soft:#edf6f3}
+body{margin:0;background:#f4f7f6;color:var(--ink);font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+[hidden]{display:none!important}
+svg{width:20px;height:20px;flex:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+h1,h2,p{margin:0}
+h1{font-size:28px;line-height:1.35;letter-spacing:-.025em}
+h2{display:flex;align-items:center;gap:9px;font-size:18px;line-height:1.5}
+h2 svg{color:var(--green)}
+button,input,select,textarea{font:inherit;color:inherit;min-width:0;max-width:100%;border:1px solid #cddbd8;border-radius:9px;padding:9px 12px;background:white}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;line-height:1.45;font-size:14px;font-weight:600;white-space:nowrap}
+button:hover:not(:disabled){background:var(--soft);border-color:#95c1b7}
+button:disabled{opacity:.49;cursor:not-allowed}
+button svg{width:17px;height:17px}
+select{cursor:pointer;text-overflow:ellipsis}
+textarea{resize:vertical;display:block;width:100%;min-height:107px;margin:13px 0 15px}
+textarea::placeholder,input::placeholder{color:#77878c}
+:focus-visible{outline:3px solid #69cbb3;outline-offset:2px}
+.mainBtn{color:white;background:var(--green);border-color:var(--green);padding:10px 19px}
+.mainBtn:hover:not(:disabled){background:#035849;border-color:#035849}
+.plain{border-color:transparent;background:transparent;padding:5px;color:var(--muted)}
+.wrap{width:min(1200px,92%);margin:auto}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.cluster{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
+.muted,small{font-size:13px;color:var(--muted)}
+.brand{font-size:19px;font-weight:700;letter-spacing:.025em}
+.brand svg{width:36px;height:36px;color:#00735e}
+.mark{font-size:12px;font-weight:700;letter-spacing:.135em}
+header{background:white;border-bottom:1px solid var(--edge)}
+header .wrap{min-height:68px;padding:12px 0}
+#identity{gap:17px;font-size:14px}
+.avatar{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:#e1f0ea;color:var(--green)}
+.avatar svg{height:17px}
+#simulation{border-radius:7px;padding:5px 10px;color:#85400b;background:#ffefd9;font-size:13px;font-weight:600}
+main{padding:26px 0 42px}
+.heading{margin-bottom:20px}
+.card{background:var(--paper);border:1px solid var(--edge);border-radius:16px;box-shadow:0 2px 3px #16312e03;padding:22px 24px;min-width:0}
+#login{display:grid;grid-template-columns:1fr 1fr;max-width:910px;margin:clamp(24px,10vh,120px) auto 0;overflow:hidden;padding:0}
+.intro{background:#0e343b;color:#fff;padding:42px;display:flex;flex-direction:column;justify-content:space-between;gap:18px}
+.intro svg{width:100%;height:auto;max-height:208px;color:#71e0c2}
+.intro p{color:#c0ded9;margin-top:10px}
+.intro .mark{color:#80dfc8;margin-bottom:16px}
+#credentials{padding:46px 44px}
+#credentials label{display:block;font-weight:600;font-size:14px;margin:20px 0 6px}
+#credentials input,#credentials select,#credentials button{width:100%}
+#credentials button{margin:24px 0 12px}
+#credentials h2{font-size:23px}
+.feedback{padding:12px 16px;margin:0 0 16px;border-radius:9px;background:#ffefd9;color:#783b13;overflow-wrap:anywhere}
+.feedback:empty{display:none}
+#loginError{padding:8px 0 0;background:none;color:#9a3f26;margin:0}
+.overview{background:#10363d;color:white;border-radius:16px;display:grid;grid-template-columns:1.65fr 1fr .66fr .66fr;align-items:center;padding:26px 0;--muted:#c1d8d8}
+.overview>div{padding:0 28px;min-width:0}
+.overview>div+div{border-left:1px solid #396067}
+.overview .label{color:#bdd8d5;font-size:14px;display:flex;align-items:center;gap:8px}
+.overview .label svg{width:18px;color:#7ce0bf}
+.overview strong{display:block;font-size:29px;line-height:1.4;margin:8px 0 4px}
+.overview .strategy strong{font-size:21px;margin:13px 0 9px}
+#gpuName{font-size:15px;font-weight:600;overflow-wrap:anywhere}
+#vram{font-size:24px;margin:6px 0 7px}
+#bar{display:flex;overflow:hidden;height:8px;background:#406168;border-radius:99px;margin:8px 0 10px}
+#alloc{background:#70e2b9}
+#headroom{background:#ffc57a}
+#gpuHint{display:flex;gap:14px;flex-wrap:wrap}
+#gpuHint span:before{display:inline-block;content:"";width:8px;height:8px;margin:0 6px 1px 0;background:#70e2b9;border-radius:2px}
+#gpuHint span+span:before{background:#ffc57a}
+.badged{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;width:fit-content;border-radius:6px;padding:3px 8px;font-size:13px;line-height:1.5;background:#edf1f3;color:#50616f}
+.badged:before{content:"";height:6px;width:6px;flex:none;border-radius:50%;background:currentColor}
+.good{background:#dff5ec;color:#00664d}
+.work{background:#e7f0ff;color:#245495}
+.caution{background:#fff1da;color:#995007}
+.bad{background:#fff0ec;color:#963928}
+.pair{display:grid;grid-template-columns:1fr 1.1fr;gap:18px;margin:18px 0;align-items:stretch}
+#request{display:flex;flex-direction:column}
+#request textarea{flex:1;max-height:238px}
+#request label{font-size:14px;color:var(--muted)}
+#model{flex:1}
+.modelRow{margin-top:18px}
+.compact{padding:6px 12px;font-size:13px}
+.tableBox{overflow:auto;max-height:300px;margin-top:14px}
+table{border-collapse:collapse;width:100%;font-size:14px;text-align:left;white-space:nowrap}
+td,th{padding:12px 10px;border-bottom:1px solid #e7eeec}
+th{font-size:13px;color:var(--muted);font-weight:500;position:sticky;top:0;background:#f3f7f6;z-index:1}
+tr:last-child td{border-bottom:0}
+td:first-child{font-weight:600;white-space:normal;overflow-wrap:anywhere;min-width:95px}
+th:last-child,td:last-child{text-align:right}
+td button{padding:4px 10px;font-size:13px;color:var(--green)}
+#adminBox{margin-top:15px;border-top:1px solid var(--edge);padding-top:14px}
+#policy{padding:6px 10px;font-size:14px;flex:1}
+.tabs{display:flex;padding:3px;border-radius:9px;background:#edf3f1}
+.tabs button{font-size:13px;background:none;border:0;padding:6px 14px;color:#536c73}
+.tabs .selected{background:white;color:var(--green);box-shadow:0 1px 3px #152f371a}
+.export{display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:600;color:var(--green);text-decoration:none;padding:6px 4px}
+.export svg{width:16px;height:16px}
+.export:hover{text-decoration:underline}
+.empty{padding:28px 5px 21px;color:var(--muted);text-align:center;font-size:14px}
+#result{border-top:1px solid var(--edge);padding-top:16px;margin-top:16px}
+#taskName{overflow-wrap:anywhere}
+#answer{font-size:16px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:360px;line-height:1.8}
+#answer:not(:empty){margin-top:14px;padding:12px 16px;background:#f4f8f7;border-left:3px solid #69b4a2;border-radius:0 7px 7px 0}
+#reason{margin-top:7px;overflow-wrap:anywhere}
+#metrics{margin-top:15px;gap:15px}
+#metrics b{font-weight:600;color:var(--ink);margin-left:6px}
+#metrics:empty{display:none}
+#cancel{color:#963928;border-color:#e8c0b4}
+.footer{margin-top:13px;font-size:12px;color:var(--muted)}
+@media(min-width:981px){
+  main{padding:19px 0 16px}.heading{margin-bottom:14px}
+  .overview{padding:20px 0}.pair{gap:16px;margin:16px 0}
+  .card{padding:19px 23px}#login{padding:0}
+  #request textarea{min-height:91px}.modelRow{margin-top:14px}
+  #result{margin-top:13px;padding-top:13px}#metrics{margin-top:12px}
+}
+@media(max-width:1080px){
+  .overview>div{padding:0 20px}.pair{grid-template-columns:1fr 1fr}.card{padding:18px}
+  td,th{padding:10px 7px}.overview{grid-template-columns:1.65fr 1fr .65fr .65fr}
+}
+@media(max-width:980px){
+  .pair{grid-template-columns:1fr}.overview{grid-template-columns:1fr 1fr;gap:20px 0}.overview>div:nth-child(3){border:none}
+  .overview strong,.overview .strategy strong{margin:4px 0}.wrap{width:94%}#credentials,.intro{padding:32px}
+}
+@media(max-width:660px){
+  .wrap{width:calc(100% - 28px)}.brand{font-size:17px}.brand svg{width:32px}
+  header .wrap{gap:8px;position:relative}#identity{gap:8px}#identity .avatar,#logout span{display:none}
+  #logout{padding:5px}#simulation{position:absolute;left:0;top:calc(100% + 10px)}
+  body.sim main{padding-top:52px}main{padding:18px 0}h1{font-size:24px}h2{font-size:17px}
+  #login{grid-template-columns:1fr;margin-top:12px}.intro svg,.intro p{display:none}.intro .mark{margin-bottom:6px}
+  #credentials,.intro{padding:26px 22px}.heading{gap:8px;margin-bottom:15px}.heading>.cluster{gap:5px}
+  #stamp{font-size:12px}.heading button{padding:6px}.heading button span{display:none}
+  .overview{padding:18px 0;gap:17px 0;border-radius:12px;grid-template-columns:1.3fr 1fr 1fr}
+  .overview>div{padding:0 12px}.overview>div:first-child{grid-column:1/-1;padding:0 16px 14px;border-bottom:1px solid #396067}
+  .overview .strategy{border:none}.overview>div:nth-child(3){border-left:1px solid #396067}
+  .overview .label{font-size:13px;gap:4px}.overview .label svg{display:none}
+  .overview strong,.overview .strategy strong{font-size:17px}.overview small{font-size:12px}
+  .card{padding:16px;border-radius:12px}.pair{gap:14px;margin:14px 0}.mainBtn{padding:10px 15px}
+  .tableBox{margin:13px -6px 0}th,td{padding:9px 6px;font-size:13px}
+  #models td:first-child{min-width:68px}#models th:nth-child(4),#models td:nth-child(4){display:none}
+  .tabs button{padding:6px 10px}#metrics{gap:8px 14px}.muted,small{font-size:12px}
+}
+</style>
+</head>
+<body>
+<svg style="display:none" aria-hidden="true">
+  <symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/></symbol>
+  <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5L2 7Zm0 5 10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="M6 3v18l15-9Z"/></symbol>
+</svg>
+<header><div class="wrap row">
+  <div class="brand cluster"><svg viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="1" width="34" height="34" rx="9" fill="currentColor" stroke="none"/><g stroke="white" stroke-width="2.8"><path d="M9 12h8l4 6h6m-18 6h8l4-6"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="24" r="1"/></g><circle cx="27" cy="18" r="3" fill="#8aebc5" stroke="none"/></svg>推理调度实验室</div>
+  <div id="identity" class="cluster" hidden>
+    <span id="simulation" hidden>模拟节点 · 无 GPU 推理</span>
+    <span class="cluster"><span class="avatar"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span><b id="username"></b></span>
+    <button class="plain" id="logout" aria-label="退出登录"><svg viewBox="0 0 24 24"><path d="M10 4H4v16h6m0-8h11m-4-4 4 4-4 4"/></svg><span>退出</span></button>
+  </div>
+</div></header>
+<main class="wrap">
+  <div id="notice" role="alert" class="feedback"></div>
+  <section id="login" class="card" hidden>
+    <div class="intro">
+      <div><div class="mark">INFERENCE LAB</div><h1>单卡多模型调度</h1><p>共享一张 GPU，按需加载模型。<br>查看排队进度与每次推理的耗时。</p></div>
+      <svg viewBox="0 0 356 172" aria-hidden="true">
+        <g opacity=".45"><path d="M34 36h40q16 0 24 15l10 18q8 17 26 17h50M34 136h40q16 0 24-15l10-18q8-17 26-17M34 86h120m53 0h94"/><circle cx="194" cy="86" r="56" stroke-dasharray="4 7"/></g>
+        <g fill="#113d40"><rect x="7" y="20" width="38" height="32" rx="8"/><rect x="7" y="70" width="38" height="32" rx="8"/><rect x="7" y="120" width="38" height="32" rx="8"/></g>
+        <path d="M18 36h16M18 86h16m-16 50h16"/><path d="M45 86h132" stroke-width="3"/>
+        <rect x="157" y="49" width="74" height="74" rx="20" fill="#154e4d" stroke="#8cecc8"/><use href="#chip" x="172" y="64" width="44" height="44"/>
+        <path d="M231 86h51" stroke-width="3"/><rect x="282" y="61" width="64" height="50" rx="10" fill="#113d40"/><path d="M297 77h34m-34 9h25m-25 9h15"/>
+      </svg>
+    </div>
+    <form id="credentials">
+      <h2>登录工作台</h2>
+      <label for="account">本地账号</label><select id="account" autocomplete="username"><option>student1</option><option>student2</option><option value="admin">admin · 管理员</option></select>
+      <label for="password">密码</label><input id="password" type="password" autocomplete="current-password" required placeholder="请输入本地账号密码">
+      <div id="loginError" class="feedback" role="alert"></div>
+      <button id="loginBtn" class="mainBtn">登录</button><small>仅使用当前实验服务配置的账号。</small>
+    </form>
+  </section>
+  <section id="dashboard" hidden>
+    <div class="row heading">
+      <div class="cluster"><h1>调度工作台</h1><span class="badged" id="online">连接中</span></div>
+      <div class="cluster"><span class="muted" id="stamp"></span><button class="plain" id="refresh" aria-label="刷新状态"><svg viewBox="0 0 24 24"><path d="M20 6v5h-5m5 0a8 8 0 1 0-1.6 6"/></svg><span>刷新</span></button></div>
+    </div>
+    <div class="overview">
+      <div>
+        <div class="label"><svg><use href="#chip"/></svg><span id="gpuName">GPU 显存</span></div>
+        <strong id="vram">—</strong>
+        <div id="bar" aria-hidden="true"><span id="alloc"></span><span id="headroom"></span></div>
+        <small id="gpuHint"><span id="budget"></span><span id="reserve"></span></small>
+      </div>
+      <div class="strategy"><div class="label"><svg><use href="#layers"/></svg>调度策略</div><strong id="strategy">—</strong><small id="rule"></small></div>
+      <div><div class="label"><svg><use href="#clock"/></svg>排队中</div><strong id="queued">—</strong><small id="timeout"></small></div>
+      <div><div class="label"><svg><use href="#play"/></svg>执行中</div><strong id="running">—</strong><small>所有账号</small></div>
+    </div>
+    <div class="pair">
+      <form id="request" class="card">
+        <div class="row"><h2><svg><use href="#send"/></svg>提交推理任务</h2><small id="quota"></small></div>
+        <div class="cluster modelRow"><label for="model">选择模型</label><select id="model" required></select></div>
+        <textarea id="prompt" aria-label="问题" required rows="3" placeholder="输入问题，例如：请用一句话解释什么是模型复用。"></textarea>
+        <div class="row"><small id="bytes">0 / 2048 字节</small><button id="submit" class="mainBtn" disabled>提交任务<svg><use href="#send"/></svg></button></div>
+      </form>
+      <section class="card">
+        <div class="row"><h2><svg><use href="#layers"/></svg>模型实例</h2><small id="modelCount"></small></div>
+        <div class="tableBox"><table id="models">
+          <thead><tr><th>模型</th><th>状态</th><th>显存需求</th><th>并发占用</th><th>历史加载</th><th id="actions" hidden>操作</th></tr></thead>
+          <tbody id="modelRows"></tbody>
+        </table></div>
+        <div class="empty" id="noModels" hidden>暂无可用模型，请联系管理员配置。</div>
+        <form id="adminBox" hidden>
+          <div class="cluster"><label for="policy">调度策略</label><select id="policy"><option value="cost">代价优先</option><option value="warm">驻留优先</option><option value="fifo">先来先服务</option></select><button id="changePolicy" class="compact">应用</button></div>
+          <p class="footer" id="adminHint"></p>
+        </form>
+      </section>
+    </div>
+    <section class="card">
+      <div class="row">
+        <h2><svg><use href="#clock"/></svg>我的任务</h2>
+        <div class="cluster">
+          <div class="tabs"><button id="latest" class="selected" aria-pressed="true">最近任务</button><button id="all" aria-pressed="false">历史指标</button></div>
+          <a class="export" href="/api/history.csv" download aria-label="导出本人的任务指标 CSV"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导出 CSV</a>
+        </div>
+      </div>
+      <div id="empty" class="empty">还没有任务。提交后可以在这里查看进度和回答。</div>
+      <div id="result" hidden>
+        <div class="row"><div class="cluster"><strong id="taskName"></strong><span class="badged" id="state"></span></div><button id="cancel" class="compact" hidden>取消任务</button></div>
+        <p class="muted" id="reason"></p><div id="answer" role="status"></div><div class="cluster muted" id="metrics"></div>
+      </div>
+      <div id="history" hidden>
+        <div class="tableBox"><table>
+          <thead><tr><th>模型 / 任务</th><th>状态</th><th>策略</th><th>复用</th><th>排队</th><th>加载</th><th>生成</th><th>总耗时</th><th>输入 / 输出 Token</th><th>详情</th></tr></thead>
+          <tbody id="taskRows"></tbody>
+        </table></div>
+        <p class="footer">按提交时间倒序排列，仅展示本人任务。未返回的指标显示为“—”。</p>
+      </div>
+    </section>
+  </section>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+function write(id,text){const el=$(id);if(el.textContent!==text)el.textContent=text}
+const policies={
+  cost:["代价优先","权衡加载代价与等待"],
+  fifo:["先来先服务","按任务到达顺序"],
+  warm:["驻留优先","优先用已加载的模型"]
+};
+const labels={
+  ready:["就绪","good"],idle:["空闲","good"],busy:["使用中","work"],
+  loading:["加载中","work"],absent:["未加载",""],blocked:["受限","caution"],
+  queued:["排队中","caution"],running:["执行中","work"],cancelling:["取消中","caution"],
+  cancelled:["已取消",""],failed:["失败","bad"],expired:["已超时","bad"],
+  unknown:["结果待确认","caution"],succeeded:["已完成","good"]
+};
+const kinds={infer:"推理",prewarm:"预热",unload:"回收"};
+const active=t=>["queued","running","cancelling"].includes(t.state);
+const known=n=>Number.isFinite(n)&&n>=0;
+const num=n=>known(n)?String(n):"—";
+const memory=n=>known(n)?(n/1024).toFixed(2)+" GiB":"—";
+const duration=n=>!known(n)?"—":n<1000?Math.round(n)+" ms":(n/1000).toFixed(2)+" s";
+const mode=t=>t.warm===true?"是":t.warm===false?"否":"—";
+const taskLabel=t=>t.model+" · "+(kinds[t.kind]||"任务");
+let user=null,data=null,writing=false,fetching=false,live=false,revision=0,timer;
+let showHistory=false,selectedId=null,previousPolicy=null,lastModels="",lastHistory="";
+function status(el,state){
+  const [name,color]=labels[state]||labels.unknown;
+  el.className="badged "+color;el.textContent=name;
+}
+function add(parent,tag,value){
+  const el=document.createElement(tag);
+  if(value!=null)el.textContent=value;
+  parent.append(el);return el;
+}
+function action(parent,name,fn){
+  const button=add(parent,"button",name);
+  button.type="button";button.onclick=fn;return button;
+}
+function setTab(history,id=null){
+  selectedId=id;showHistory=history;
+  write("latest",id?"返回最近任务":"最近任务");
+  for(const key of ["all","latest"]){
+    const on=(key==="all")===history;
+    $(key).classList.toggle("selected",on);$(key).setAttribute("aria-pressed",String(on));
+  }
+  if(data){drawTasks();controls()}
+}
+function focusTask(){
+  return data?.tasks.find(t=>t.id===selectedId)||data?.tasks[0];
+}
+function canSwitch(){
+  return data?.admin===true&&data.queued===0&&data.running===0&&!data.tasks.some(active);
+}
+function controls(){
+  const blocked=!live||!data||writing;
+  const activeCount=data?.tasks.filter(active).length??0;
+  const body=$("prompt").value.trim(),len=new TextEncoder().encode(body).length;
+  write("bytes",len+" / 2048 字节");
+  $("bytes").style.color=len>2048?"#963928":"";
+  $("submit").disabled=blocked||!data.online||!body||len>2048||!$("model").value||
+      activeCount>=data.limit||data.models.find(m=>m.name===$("model").value)?.state==="blocked";
+  $("refresh").disabled=fetching||writing;
+  $("cancel").disabled=blocked||!["queued","running"].includes(focusTask()?.state);
+  $("changePolicy").disabled=blocked||!canSwitch()||$("policy").value===data.policy;
+  $("policy").disabled=blocked||!canSwitch();
+  for(const button of $("modelRows").querySelectorAll("button"))button.disabled=blocked||!data.online||activeCount>=data.limit;
+  $("logout").disabled=writing;
+}
+function drawOverview(){
+  const gpu=data.gpu||{},free=gpu.free_mib,total=gpu.total_mib,reserve=gpu.reserve_mib;
+  const budget=known(free)&&known(reserve)?Math.max(0,free-reserve):null;
+  $("simulation").hidden=!data.simulation;
+  document.body.classList.toggle("sim",!!data.simulation);
+  write("online",data.online?"节点在线":"节点离线");
+  $("online").className="badged "+(data.online?"good":"bad");
+  write("stamp","更新于 "+new Date().toLocaleTimeString("zh-CN",{hour12:false}));
+  write("gpuName",gpu.name||"GPU 显存");
+  write("vram","可用 "+memory(free)+" / "+memory(total));
+  write("budget","可分配 "+memory(budget));
+  write("reserve","预留 "+memory(reserve));
+  const visible=budget!=null&&total>0&&free<=total;
+  $("alloc").style.width=(visible?budget/total*100:0)+"%";
+  $("headroom").style.width=(visible?Math.min(free,reserve)/total*100:0)+"%";
+  const policy=policies[data.policy]||["—",""];
+  write("strategy",policy[0]);write("rule",policy[1]);
+  write("queued",num(data.queued));write("running",num(data.running));
+  write("timeout","超时 "+num(data.timeout_s)+" 秒");
+  write("quota","我的并发任务 "+data.tasks.filter(active).length+" / "+num(data.limit));
+}
+function drawModels(){
+  const admin=data.admin===true;
+  $("adminBox").hidden=$("actions").hidden=!admin;
+  if(admin){
+    if(previousPolicy!==data.policy)$("policy").value=data.policy;
+    previousPolicy=data.policy;
+    write("adminHint",canSwitch()?"仅可回收空闲实例。切换后的策略适用于新任务。":"有任务正在排队或执行，结束后可切换策略。");
+  }
+  const list=data.models;
+  write("modelCount",list.length+" 个模型");
+  $("noModels").hidden=!!list.length;
+  const select=$("model"),names=list.map(m=>m.name);
+  if(JSON.stringify(names)!==JSON.stringify(Array.from(select.options,o=>o.value))){
+    const name=select.value;
+    select.replaceChildren(...names.map(n=>new Option(n,n)));
+    if(names.includes(name))select.value=name;
+  }
+  const signature=JSON.stringify([admin,list]);
+  if(signature===lastModels)return;
+  lastModels=signature;
+  const table=$("modelRows");table.replaceChildren();
+  for(const m of list){
+    const row=add(table,"tr");add(row,"td",m.name);
+    status(add(add(row,"td"),"span"),m.state);
+    add(row,"td",memory(m.mib));add(row,"td",num(m.used)+" / "+num(m.slots));
+    add(row,"td",duration(m.load_ms));
+    if(admin){
+      const cell=add(row,"td");
+      const op=m.state==="absent"?"prewarm":(["idle","ready"].includes(m.state)&&m.used===0?"unload":null);
+      if(op)action(cell,op==="unload"?"回收":"预热",()=>mutate("models",{model:m.name,action:op}));
+      else cell.textContent="—";
+    }
+  }
+}
+function drawTasks(){
+  const t=focusTask();
+  $("empty").hidden=!!t;
+  $("result").hidden=!t||showHistory;
+  $("history").hidden=!t||!showHistory;
+  if(!t)return;
+  if(showHistory){
+    const history=JSON.stringify(data.tasks);
+    if(history===lastHistory)return;
+    lastHistory=history;
+    const table=$("taskRows");table.replaceChildren();
+    for(const task of data.tasks){
+      const tr=add(table,"tr");add(tr,"td",taskLabel(task));
+      status(add(add(tr,"td"),"span"),task.state);
+      add(tr,"td",policies[task.policy]?.[0]||"—");add(tr,"td",mode(task));
+      for(const k of ["wait_ms","load_ms","generation_ms","total_ms"])add(tr,"td",duration(task[k]));
+      add(tr,"td",num(task.input_tokens)+" / "+num(task.output_tokens));
+      action(add(tr,"td"),"查看",()=>setTab(false,task.id));
+    }
+    return;
+  }
+  write("taskName",taskLabel(t));status($("state"),t.state);
+  write("reason",t.reason||"");write("answer",t.answer??"");
+  $("cancel").hidden=!active(t);
+  const metrics=$("metrics");metrics.replaceChildren();
+  for(const [label,v] of [["策略",policies[t.policy]?.[0]],["实例复用",mode(t)],["排队",duration(t.wait_ms)],
+    ["加载",duration(t.load_ms)],["生成",duration(t.generation_ms)],["总耗时",duration(t.total_ms)],
+    ["输入",num(t.input_tokens)],["输出",num(t.output_tokens)]]){
+    if(v&&v!=="—")add(add(metrics,"span",label),"b",v+(["输入","输出"].includes(label)?" Token":""));
+  }
+}
+function draw(){
+  drawOverview();drawModels();drawTasks();controls();
+}
+function identify(session){
+  clearTimeout(timer);revision++;previousPolicy=null;lastModels=lastHistory="";
+  user=session?.user||null;writing=fetching=live=false;data=null;
+  $("login").hidden=!!user;$("dashboard").hidden=$("identity").hidden=!user;
+  $("simulation").hidden=$("adminBox").hidden=true;document.body.classList.remove("sim");
+  write("online","连接中");$("online").className="badged";
+  $("result").hidden=$("history").hidden=true;
+  for(const id of ["notice","loginError","answer","metrics","reason","state","taskName","taskRows","modelRows","model","stamp",
+      "gpuName","budget","reserve","modelCount","quota","timeout","rule"])write(id,"");
+  for(const id of ["strategy","queued","running","vram"])write(id,"—");
+  $("alloc").style.width=$("headroom").style.width="0";
+  $("prompt").value=$("password").value="";write("username",user||"");
+  setTab(false);controls();
+  if(user)refresh();
+}
+async function api(path,body){
+  const ctrl=new AbortController(),timeout=setTimeout(()=>ctrl.abort(),12000);
+  try{
+    const response=await fetch("/api/"+path,{cache:"no-store",signal:ctrl.signal,
+      ...(body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});
+    const result=await response.json();
+    if(!response.ok)throw Object.assign(new Error(result.error||"操作未完成"),{code:response.status});
+    return result;
+  }catch(error){
+    if(error.code&&error instanceof Error&&error.name==="Error")throw error;
+    throw new Error("无法确认服务响应，请刷新状态后再操作。");
+  }finally{clearTimeout(timeout)}
+}
+function handleError(error){
+  if(error.code===401){identify(null);write("loginError","登录已失效，请重新登录。");return}
+  write("notice",error.message);
+}
+async function refresh(keepMessage=false){
+  if(!user||fetching||writing)return;
+  clearTimeout(timer);fetching=true;controls();
+  const current=revision;
+  try{
+    const response=await api("status");
+    if(current!==revision)return;
+    if(response.user!==user){identify(null);write("loginError","会话已变更，请重新登录。");return}
+    if(!Array.isArray(response.tasks)||!Array.isArray(response.models))throw new Error("服务返回的状态不完整。");
+    data=response;live=true;if(!keepMessage)write("notice","");
+    draw();
+  }catch(error){
+    if(current!==revision)return;
+    live=false;write("online","状态待确认");$("online").className="badged caution";handleError(error);
+  }finally{
+    if(current===revision){
+      fetching=false;controls();
+      timer=setTimeout(refresh,data?.tasks.some(active)?900:3500);
+    }
+  }
+}
+async function mutate(path,body){
+  if(!user||!live||writing)return;
+  const current=++revision;
+  clearTimeout(timer);fetching=false;writing=true;controls();write("notice","");
+  let keep=false;
+  try{
+    const result=await api(path,body);
+    if(current!==revision)return;
+    if(!result.ok)throw new Error("操作未确认，请刷新后核对。");
+    if(path==="tasks"&&$("prompt").value.trim()===body.prompt)$("prompt").value="";
+    if(path!=="policy")setTab(false);
+  }catch(error){
+    if(current!==revision)return;
+    keep=true;handleError(error);
+  }finally{
+    if(current===revision){writing=false;live=false;await refresh(keep)}
+  }
+}
+$("credentials").onsubmit=async e=>{
+  e.preventDefault();$("loginBtn").disabled=true;
+  const current=++revision;
+  try{
+    const s=await api("login",{user:$("account").value,password:$("password").value});
+    if(current===revision)identify(s);
+  }catch(error){write("loginError",error.message)}
+  finally{$("loginBtn").disabled=false;$("password").value=""}
+};
+$("logout").onclick=async()=>{
+  if(writing)return;
+  revision++;clearTimeout(timer);writing=true;fetching=false;controls();
+  try{await api("logout",{});identify(null)}
+  catch(error){writing=false;handleError(error);refresh(true)}
+};
+$("refresh").onclick=()=>refresh();
+$("model").onchange=$("policy").onchange=$("prompt").oninput=controls;
+$("latest").onclick=()=>setTab(false);
+$("all").onclick=()=>setTab(true);
+$("request").onsubmit=e=>{
+  e.preventDefault();
+  if(!$("submit").disabled)mutate("tasks",{model:$("model").value,prompt:$("prompt").value.trim()});
+};
+$("cancel").onclick=()=>{
+  const task=focusTask();
+  if(task&&active(task)&&!$("cancel").disabled)mutate("tasks/"+encodeURIComponent(task.id)+"/cancel",{});
+};
+$("adminBox").onsubmit=e=>{
+  e.preventDefault();
+  if(canSwitch()&&!$("changePolicy").disabled)mutate("policy",{policy:$("policy").value});
+};
+api("session").then(identify).catch(error=>{identify(null);write("loginError",error.message)});
+</script>
+</body>
+</html>

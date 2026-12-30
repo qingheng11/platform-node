@@ -5,6 +5,8 @@ mod doctor;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod generation_policy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod gpu_scope;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod local_model;
@@ -14,9 +16,9 @@ mod model_pool;
 mod model_stream;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod private_fs;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "platform"))]
 mod pull;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "platform"))]
 mod remote;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod repetition_guard;
@@ -24,7 +26,7 @@ mod repetition_guard;
 mod resource_plan;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod state;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "platform"))]
 mod web_result;
 
 use std::{ffi::OsString, path::PathBuf, process::ExitCode};
@@ -140,6 +142,10 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
             | "model-run-stream-stdin"
             | "model-stream-events"),
         ), options @ ..] => {
+            #[cfg(not(feature = "platform"))]
+            if matches!(*action, "pull" | "pull-received" | "connect") {
+                return Err("本机构建未启用平台命令，请执行 compute-node --help。".into());
+            }
             let mut data_dir = None;
             let mut json = false;
             let mut expected_run = None;
@@ -236,7 +242,15 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
 
 fn execute() -> Result<(), String> {
     match parse(std::env::args_os().skip(1))? {
-        Command::Help => println!("{HELP}"),
+        Command::Help => {
+            for line in HELP.lines() {
+                #[cfg(not(feature = "platform"))]
+                if line.starts_with("  pull ") || line.starts_with("  connect ") {
+                    continue;
+                }
+                println!("{line}");
+            }
+        }
         Command::Version => println!("compute-node {}", env!("CARGO_PKG_VERSION")),
         Command::Local {
             action,
@@ -308,6 +322,7 @@ fn run_local(
         cli_output::print(&view, json, cli_output::format_generation_policy);
         return Ok(());
     }
+    #[cfg(feature = "platform")]
     if matches!(action, "pull" | "pull-received") {
         state::require_installation(&paths)?;
         state::validate_existing_paths(&paths)?;
@@ -347,7 +362,7 @@ fn run_local(
         return Ok(());
     }
     if action == "gpu" && model_args[0] == "inventory" {
-        let gpus = remote::gpu_inventory()?;
+        let gpus = gpu_scope::gpu_inventory()?;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({ "gpus": gpus }))
@@ -355,6 +370,7 @@ fn run_local(
         );
         return Ok(());
     }
+    #[cfg(feature = "platform")]
     if action == "connect" {
         state::require_installation(&paths)?;
         return remote::run(PathBuf::from(&model_args[0]), paths);

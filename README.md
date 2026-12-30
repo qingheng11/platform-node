@@ -1,5 +1,10 @@
 # Platform Node
 
+**单卡调度工作台** · [部署与验收手册](thesis/LAN.md)。一台 Linux 服务器运行网页、账号、数据库与调度服务。可信内网演示用 LAN HTTP，远程开发用本机 HTTP 配合 SSH 隧道。两个模式均无需配置浏览器证书。原 HTTPS 模式保留。
+
+**单卡毕设入口** · [单机多用户调度、实测与答辩说明](thesis/README.md)。运行 `python3 thesis/lab.py --demo` 可在本机演练。单卡实测采用轻量节点与独立网页，无需启动下文的多节点平台。
+
+
 > A crash-consistent, mutually-authenticated scheduler for text-inference jobs across a fleet of Linux x86_64 GPU workers — written in Rust.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

@@ -1,4 +1,8 @@
 /target/
+/evidence/
+/defense/evidence/
+/defense/*.mp4
+/defense/*.json
 /dist/
 __pycache__/
 *.pyc
@@ -23,3 +27,13 @@ __pycache__/
 /model-sources/
 /model-plans/
 /web-admissions/
+/lab-pass*.json
+/measured-*.csv
+/thesis/frontend/node_modules/
+/thesis/frontend/dist/
+/thesis/frontend/*.tsbuildinfo
+/vendor/
+/.venv/
+/platform-data/
+*.db-shm
+*.db-wal

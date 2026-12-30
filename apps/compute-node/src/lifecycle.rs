@@ -46,6 +46,8 @@ struct Request {
     generation: Option<u64>,
     run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_gpu_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<ModelRequest>,
 }
 
@@ -108,6 +110,7 @@ pub fn status(paths: Paths) -> Result<Status, String> {
         installation_id: identity.installation_id.clone(),
         generation: None,
         run_id: None,
+        expected_gpu_uuid: None,
         model: None,
     };
     if let Ok(reply) =
@@ -149,6 +152,7 @@ pub fn stop(paths: Paths) -> Result<Status, String> {
         installation_id: record.installation_id.clone(),
         generation: Some(record.generation),
         run_id: Some(record.run_id.clone()),
+        expected_gpu_uuid: None,
         model: None,
     };
     let execution = runtime()?;
@@ -196,6 +200,7 @@ pub(super) fn model_request(
         installation_id: current.installation_id,
         generation: Some(current.generation),
         run_id: Some(current.run_id),
+        expected_gpu_uuid: crate::gpu_scope::pinned()?,
         model: Some(model),
     };
     runtime()?
@@ -285,6 +290,9 @@ impl Drop for SocketGuard {
 pub fn serve(paths: Paths) -> Result<(), String> {
     let identity = state::require_installation(&paths)?;
     state::validate_existing_paths(&paths)?;
+    if crate::gpu_scope::pinned()?.is_some() {
+        crate::gpu_scope::gpu_inventory()?;
+    }
     let _lock = private_fs::lock(&paths.runtime.join("node.lock"), false)?;
     let pool = Arc::new(ModelPool::new(
         paths.clone(),
@@ -377,10 +385,13 @@ async fn serve_inner(
             &paths.logs.join("node.log"),
             &serde_json::json!({"event":"local_started","runtime":record}),
         )?;
+        #[cfg(feature = "platform")]
         println!(
             "本机节点已启动：代次 {}。跨机联调用 compute-node connect；Ctrl+C 正常停止。",
             generation
         );
+        #[cfg(not(feature = "platform"))]
+        println!("本机节点已启动：代次 {generation}。Ctrl+C 正常停止。");
         loop {
             tokio::select! {
                 _ = terminate.recv() => break,
@@ -443,6 +454,12 @@ async fn handle(
     let status_ok = identity_ok && request.command == "status" && request.model.is_none();
     let mut model_result = None;
     let error = match (fenced, request.command.as_str(), request.model) {
+        (true, "model", Some(_))
+            if request.expected_gpu_uuid.is_some()
+                && request.expected_gpu_uuid != crate::gpu_scope::pinned()? =>
+        {
+            Some("客户端 THESIS_GPU_UUID 与运行中的节点不一致，请按同一配置启动 serve。".into())
+        }
         (true, "model", Some(model)) => match pool.execute(model).await {
             Ok(value) => {
                 model_result = Some(value);

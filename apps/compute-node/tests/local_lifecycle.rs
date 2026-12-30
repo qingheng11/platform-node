@@ -44,6 +44,7 @@ impl Sandbox {
             .env("XDG_DATA_HOME", self.root.path().join("data"))
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
             .env("XDG_RUNTIME_DIR", self.root.path().join("runtime"))
+            .env_remove("THESIS_GPU_UUID")
             .env_remove("COMPUTE_NODE_DATA_DIR");
         command
     }
@@ -66,6 +67,7 @@ impl Sandbox {
         self.json(&["status", "--json"])
     }
     fn start(&self) -> Node {
+        let record = path(&self.status(), "state").join("runtime.json");
         let mut node = Node(
             self.command(&["serve"])
                 .stdout(Stdio::null())
@@ -79,7 +81,18 @@ impl Sandbox {
                 node.0.try_wait().unwrap().is_none(),
                 "node exited during startup"
             );
-            if self.status()["local_status"] == "running" {
+            // serve publishes its run record atomically after reserving the
+            // generation and making the socket private. Polling status earlier
+            // can catch a replaced inode or the interval between bind and chmod.
+            let published = match fs::read(&record) {
+                Ok(bytes) => {
+                    let run: Value = serde_json::from_slice(&bytes).unwrap();
+                    run["pid"] == node.0.id() && run["state"] == "running"
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("could not read startup record: {error}"),
+            };
+            if published && self.status()["local_status"] == "running" {
                 return node;
             }
             thread::sleep(Duration::from_millis(20));
@@ -124,6 +137,33 @@ fn control(socket: &Path, value: Value) -> Value {
     let mut response = vec![0; length];
     stream.read_exact(&mut response).unwrap();
     serde_json::from_slice(&response).unwrap()
+}
+
+#[test]
+fn invalid_pin_stops_startup_and_pinned_clients_cannot_reuse_unpinned_node() {
+    let sandbox = Sandbox::new();
+    sandbox.init();
+    let invalid = sandbox
+        .command(&["serve"])
+        .env("THESIS_GPU_UUID", "0")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("THESIS_GPU_UUID"));
+    assert_eq!(sandbox.status()["local_status"], "stopped");
+    let mut node = sandbox.start();
+    let result = sandbox
+        .command(&["model", "estimate", "test", "--json"])
+        .env(
+            "THESIS_GPU_UUID",
+            "GPU-00000000-0000-4000-8000-000000000001",
+        )
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("THESIS_GPU_UUID"));
+    assert_eq!(sandbox.json(&["stop", "--json"])["local_status"], "stopped");
+    wait_success(&mut node);
 }
 
 #[test]
